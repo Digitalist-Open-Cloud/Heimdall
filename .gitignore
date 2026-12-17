@@ -1,0 +1,14 @@
+# Binaries
+/heimdall
+/bin/
+
+# Local state and scratch files
+state.json
+*.test
+*.out
+coverage.txt
+
+# Editors / OS
+.DS_Store
+.idea/
+.vscode/

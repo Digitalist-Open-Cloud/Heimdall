@@ -1,0 +1,27 @@
+# Heimdall configuration.
+#
+# The Slack webhook URL is never written here: set slack.webhook_url_env to
+# the name of the environment variable that holds it (default
+# SLACK_WEBHOOK_URL) and inject it from a Kubernetes Secret.
+
+interval_minutes: 5
+state_file: /var/lib/heimdall/state.json
+log_level: info
+
+slack:
+  webhook_url_env: SLACK_WEBHOOK_URL
+  # channel: "#ops-alerts"
+
+http:
+  timeout_seconds: 10
+  expected_status: [200, 204, 301, 302]
+  follow_redirects: true
+  tls_check: true
+  tls_warn_days: 14
+
+domains:
+  - name: example.com
+    record_types: [A, AAAA, CNAME]
+    url: https://example.com/
+    # cname_target: www.example.com
+    # allowed_ips: [203.0.113.10]
