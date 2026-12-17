@@ -20,8 +20,10 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"github.com/mikke/heimdall/internal/config"
+	"github.com/mikke/heimdall/internal/dns"
 	"github.com/mikke/heimdall/internal/telemetry"
 )
 
@@ -86,16 +88,40 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		}
 	}()
 
+	resolver, err := dns.New(cfg.DNS.Resolver, time.Duration(cfg.DNS.TimeoutSeconds)*time.Second)
+	if err != nil {
+		logger.Error("invalid DNS resolver configuration", "error", err)
+		return exitRuntime
+	}
+
 	logger.Info("heimdall starting",
 		"version", version,
 		"config", *configPath,
 		"domains", len(cfg.Domains),
+		"resolver", resolver.Server(),
 		"dry_run", *dryRun,
 	)
 
-	// The checking pipeline is added in a later phase. For now a run records
-	// what it was asked to do and exits cleanly.
-	logger.Info("run complete", "domains_checked", 0, "note", "check pipeline not implemented yet")
+	if *dryRun {
+		// A dry run reports what the checks observe and sends nothing; no
+		// state is written and no Slack request is made.
+		inst := dns.NewInstruments()
+		for _, d := range cfg.Domains {
+			for _, rt := range d.RecordTypes {
+				res := inst.Lookup(ctx, resolver, d.Name, rt)
+				attrs := []any{"domain", d.Name, "record_type", rt, "status", string(res.Status)}
+				switch {
+				case res.Status == dns.StatusError:
+					logger.Warn("DNS lookup failed", append(attrs, "records", res.Records, "error", res.Err)...)
+				default:
+					logger.Info("DNS lookup", append(attrs, "records", res.Records)...)
+				}
+			}
+		}
+	}
+
+	// The checking pipeline (state, diffing, Slack) is added in later phases.
+	logger.Info("run complete", "domains_checked", 0, "note", "diff and alerting not implemented yet")
 	return exitOK
 }
 

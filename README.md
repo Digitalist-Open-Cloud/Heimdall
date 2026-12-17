@@ -10,8 +10,13 @@ alerts on changes and exits.
 ## Status
 
 Phase 1 (skeleton) is in place: configuration loading and validation, CLI
-flags and exit codes, and the OpenTelemetry bootstrap. DNS checks,
-reachability checks, state, diffing and Slack notifications are added in
+flags and exit codes, and the OpenTelemetry bootstrap.
+
+Phase 2 (DNS checks) is in place: A/AAAA/CNAME lookups through a single
+configured upstream, with normalized and sorted answers. `-dry-run` logs the
+records each configured domain resolves to.
+
+Reachability checks, state, diffing and Slack notifications are added in
 later phases.
 
 ## Usage
@@ -34,6 +39,17 @@ error.
 See [`config.example.yaml`](config.example.yaml). Secrets such as the Slack
 webhook URL are read from environment variables named in the config, never
 from the file itself.
+
+Every DNS lookup goes through the single upstream in `dns.resolver`
+(default `1.1.1.1:53`) so answers from CDN or geo-aware names compare cleanly
+between runs.
+
+## OpenTelemetry data
+
+| Instrument | Type | Description |
+| --- | --- | --- |
+| `dns.lookup` | span | One DNS record lookup. Attributes: `dns.domain`, `dns.record_type`, `dns.resolver`, `dns.result` (`ok`, `nxdomain`, `error`), `dns.records` (normalized answers; span-only). |
+| `dns_watch_checks_total` | counter | Lookups by `domain`, `record_type` and `result`. Record values never appear as metric labels. |
 
 ## OpenTelemetry
 

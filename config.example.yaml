@@ -8,6 +8,12 @@ interval_minutes: 5
 state_file: /var/lib/heimdall/state.json
 log_level: info
 
+dns:
+  # Every lookup goes through this single upstream so answers are comparable
+  # across runs. Point it at your cluster resolver, or a public one.
+  resolver: 1.1.1.1:53
+  timeout_seconds: 5
+
 slack:
   webhook_url_env: SLACK_WEBHOOK_URL
   # channel: "#ops-alerts"

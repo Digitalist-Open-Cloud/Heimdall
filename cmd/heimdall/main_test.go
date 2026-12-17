@@ -3,11 +3,41 @@ package main
 import (
 	"bytes"
 	"context"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/miekg/dns"
 )
+
+// startFakeDNS runs a UDP DNS server that answers A queries for any name with
+// ip and returns NOERROR with no answers for everything else.
+func startFakeDNS(t *testing.T, ip string) string {
+	t.Helper()
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	server := &dns.Server{PacketConn: pc, Handler: dns.HandlerFunc(func(w dns.ResponseWriter, req *dns.Msg) {
+		msg := new(dns.Msg)
+		msg.SetReply(req)
+		if len(req.Question) == 1 && req.Question[0].Qtype == dns.TypeA {
+			msg.Answer = []dns.RR{&dns.A{
+				Hdr: dns.RR_Header{Name: req.Question[0].Name, Rrtype: dns.TypeA, Class: dns.ClassINET},
+				A:   net.ParseIP(ip),
+			}}
+		}
+		_ = w.WriteMsg(msg)
+	})}
+	started := make(chan struct{})
+	server.NotifyStartedFunc = func() { close(started) }
+	go func() { _ = server.ActivateAndServe() }()
+	<-started
+	t.Cleanup(func() { _ = server.Shutdown() })
+	return pc.LocalAddr().String()
+}
 
 const testConfig = `
 domains:
@@ -88,6 +118,55 @@ func TestValidConfigRuns(t *testing.T) {
 		if !strings.Contains(out, want) {
 			t.Errorf("stdout = %q, want it to contain %q", out, want)
 		}
+	}
+}
+
+func TestDryRunResolvesConfiguredDomains(t *testing.T) {
+	t.Setenv("OTEL_SDK_DISABLED", "true")
+	addr := startFakeDNS(t, "203.0.113.10")
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yaml")
+	cfg := "dns:\n  resolver: " + addr + "\ndomains:\n  - name: example.com\n    record_types: [A, AAAA]\n    url: https://example.com/\n"
+	if err := os.WriteFile(path, []byte(cfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	code := run(context.Background(), []string{"-config", path, "-dry-run"}, &stdout, &stderr)
+	if code != exitOK {
+		t.Fatalf("exit = %d, want %d (stderr: %s)", code, exitOK, stderr.String())
+	}
+	out := stdout.String()
+	for _, want := range []string{
+		`"record_type":"A"`,
+		`"status":"ok"`,
+		`"records":["203.0.113.10"]`,
+		`"record_type":"AAAA"`,
+		`"records":[]`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("stdout = %q, want it to contain %q", out, want)
+		}
+	}
+}
+
+func TestDryRunReportsLookupFailure(t *testing.T) {
+	t.Setenv("OTEL_SDK_DISABLED", "true")
+	// Nothing listens on port 1: queries fail fast with connection refused.
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yaml")
+	cfg := "dns:\n  resolver: 127.0.0.1:1\n  timeout_seconds: 1\ndomains:\n  - name: example.com\n    record_types: [A]\n    url: https://example.com/\n"
+	if err := os.WriteFile(path, []byte(cfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	code := run(context.Background(), []string{"-config", path, "-dry-run"}, &stdout, &stderr)
+	if code != exitOK {
+		t.Fatalf("exit = %d, want %d (stderr: %s)", code, exitOK, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), `"status":"error"`) {
+		t.Errorf("stdout = %q, want a DNS lookup failure logged", stdout.String())
 	}
 }
 

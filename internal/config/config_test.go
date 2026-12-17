@@ -73,6 +73,22 @@ domains:
 	if cfg.HTTP.TimeoutSeconds != 10 {
 		t.Errorf("TimeoutSeconds = %d", cfg.HTTP.TimeoutSeconds)
 	}
+	if cfg.DNS.Resolver != DefaultResolver {
+		t.Errorf("DNS.Resolver = %q, want %q", cfg.DNS.Resolver, DefaultResolver)
+	}
+	if cfg.DNS.TimeoutSeconds != DefaultResolverTimeoutSecs {
+		t.Errorf("DNS.TimeoutSeconds = %d, want %d", cfg.DNS.TimeoutSeconds, DefaultResolverTimeoutSecs)
+	}
+}
+
+func TestParseCustomResolver(t *testing.T) {
+	cfg, err := Parse([]byte("dns:\n  resolver: 9.9.9.9:53\n  timeout_seconds: 3\ndomains:\n  - name: e.com\n    record_types: [A]\n    url: https://e.com/\n"))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if cfg.DNS.Resolver != "9.9.9.9:53" || cfg.DNS.TimeoutSeconds != 3 {
+		t.Errorf("DNS = %+v, want resolver 9.9.9.9:53 timeout 3", cfg.DNS)
+	}
 }
 
 func TestParseInvalid(t *testing.T) {
@@ -125,6 +141,21 @@ func TestParseInvalid(t *testing.T) {
 			name: "no record types",
 			yaml: "domains:\n  - name: e.com\n    url: https://e.com/\n",
 			want: "record_types: at least one record type is required",
+		},
+		{
+			name: "duplicate record type",
+			yaml: "domains:\n  - name: e.com\n    record_types: [A, A, AAAA]\n    url: https://e.com/\n",
+			want: `duplicate type "A"`,
+		},
+		{
+			name: "bad resolver",
+			yaml: "dns:\n  resolver: not-a-host-port\ndomains:\n  - name: e.com\n    record_types: [A]\n    url: https://e.com/\n",
+			want: "dns.resolver",
+		},
+		{
+			name: "bad resolver port",
+			yaml: "dns:\n  resolver: 1.1.1.1:notaport\ndomains:\n  - name: e.com\n    record_types: [A]\n    url: https://e.com/\n",
+			want: "dns.resolver",
 		},
 	}
 	for _, tt := range tests {

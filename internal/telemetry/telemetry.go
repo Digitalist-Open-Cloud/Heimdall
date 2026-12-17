@@ -37,6 +37,13 @@ import (
 // DefaultServiceName is used when OTEL_SERVICE_NAME is not set.
 const DefaultServiceName = "heimdall"
 
+// Instrumentation scope names. One per package that creates spans or metrics,
+// matching the Go import path of the package.
+const (
+	DNSScopeName    = "github.com/mikke/heimdall/internal/dns"
+	RunnerScopeName = "github.com/mikke/heimdall/internal/runner"
+)
+
 // DefaultShutdownTimeout bounds how long Shutdown waits for exporters to flush.
 const DefaultShutdownTimeout = 5 * time.Second
 

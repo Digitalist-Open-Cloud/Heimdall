@@ -4,6 +4,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"os"
 	"strings"
@@ -14,21 +15,37 @@ import (
 
 // Default values applied when the configuration file leaves a field unset.
 const (
-	DefaultIntervalMinutes  = 5
-	DefaultHTTPTimeoutSecs  = 10
-	DefaultTLSWarnDays      = 14
-	DefaultLogLevel         = "info"
-	DefaultStateFile        = "/var/lib/heimdall/state.json"
+	DefaultIntervalMinutes = 5
+	DefaultHTTPTimeoutSecs = 10
+	DefaultTLSWarnDays     = 14
+	DefaultLogLevel        = "info"
+	DefaultStateFile       = "/var/lib/heimdall/state.json"
 )
+
+// DefaultResolver is the DNS upstream used when dns.resolver is unset.
+const DefaultResolver = "1.1.1.1:53"
+
+// DefaultResolverTimeoutSecs is the DNS query timeout in seconds.
+const DefaultResolverTimeoutSecs = 5
 
 // Config is the top-level configuration for a Heimdall run.
 type Config struct {
 	IntervalMinutes int         `yaml:"interval_minutes"`
 	StateFile       string      `yaml:"state_file"`
 	LogLevel        string      `yaml:"log_level"`
+	DNS             DNSConfig   `yaml:"dns"`
 	Slack           SlackConfig `yaml:"slack"`
 	HTTP            HTTPConfig  `yaml:"http"`
 	Domains         []Domain    `yaml:"domains"`
+}
+
+// DNSConfig controls how records are resolved.
+type DNSConfig struct {
+	// Resolver is the upstream host:port every lookup goes through. It is
+	// fixed on purpose: answers from different resolvers (CDN/geo DNS) are
+	// not comparable across runs.
+	Resolver       string `yaml:"resolver"`
+	TimeoutSeconds int    `yaml:"timeout_seconds"`
 }
 
 // SlackConfig controls how alerts are delivered to Slack.
@@ -41,12 +58,12 @@ type SlackConfig struct {
 
 // HTTPConfig controls the reachability and TLS checks.
 type HTTPConfig struct {
-	TimeoutSeconds  int      `yaml:"timeout_seconds"`
-	ExpectedStatus  []int    `yaml:"expected_status"`
-	FollowRedirects *bool    `yaml:"follow_redirects"`
-	TLSCheck        *bool    `yaml:"tls_check"`
-	TLSWarnDays     int      `yaml:"tls_warn_days"`
-	UserAgent       string   `yaml:"user_agent"`
+	TimeoutSeconds  int    `yaml:"timeout_seconds"`
+	ExpectedStatus  []int  `yaml:"expected_status"`
+	FollowRedirects *bool  `yaml:"follow_redirects"`
+	TLSCheck        *bool  `yaml:"tls_check"`
+	TLSWarnDays     int    `yaml:"tls_warn_days"`
+	UserAgent       string `yaml:"user_agent"`
 }
 
 // Domain describes what to watch for a single DNS name: its records and,
@@ -100,6 +117,12 @@ func (c *Config) applyDefaults() {
 	if c.LogLevel == "" {
 		c.LogLevel = DefaultLogLevel
 	}
+	if c.DNS.Resolver == "" {
+		c.DNS.Resolver = DefaultResolver
+	}
+	if c.DNS.TimeoutSeconds == 0 {
+		c.DNS.TimeoutSeconds = DefaultResolverTimeoutSecs
+	}
 	if c.Slack.WebhookURLEnv == "" {
 		c.Slack.WebhookURLEnv = "SLACK_WEBHOOK_URL"
 	}
@@ -136,6 +159,14 @@ func (c *Config) Validate() error {
 	if c.HTTP.TimeoutSeconds < 1 || c.HTTP.TimeoutSeconds > 120 {
 		add("http.timeout_seconds: must be between 1 and 120, got %d", c.HTTP.TimeoutSeconds)
 	}
+	if c.DNS.TimeoutSeconds < 1 || c.DNS.TimeoutSeconds > 60 {
+		add("dns.timeout_seconds: must be between 1 and 60, got %d", c.DNS.TimeoutSeconds)
+	}
+	if c.DNS.Resolver != "" {
+		if err := validateResolver(c.DNS.Resolver); err != nil {
+			add("dns.resolver: %v", err)
+		}
+	}
 	switch c.LogLevel {
 	case "debug", "info", "warn", "error":
 	default:
@@ -165,10 +196,16 @@ func (c *Config) Validate() error {
 		if len(d.RecordTypes) == 0 {
 			add("%s.record_types: at least one record type is required", prefix)
 		}
+		seenTypes := make(map[string]struct{}, len(d.RecordTypes))
 		for _, rt := range d.RecordTypes {
 			if !isSupportedRecordType(rt) {
 				add("%s.record_types: unsupported type %q (want A, AAAA or CNAME)", prefix, rt)
+				continue
 			}
+			if _, dup := seenTypes[rt]; dup {
+				add("%s.record_types: duplicate type %q", prefix, rt)
+			}
+			seenTypes[rt] = struct{}{}
 		}
 		if d.URL == "" {
 			add("%s.url: must not be empty", prefix)
@@ -196,6 +233,20 @@ func isSupportedRecordType(rt string) bool {
 
 func normalizeName(name string) string {
 	return strings.ToLower(strings.TrimSuffix(name, "."))
+}
+
+func validateResolver(server string) error {
+	host, port, err := net.SplitHostPort(server)
+	if err != nil {
+		return fmt.Errorf("must be host:port, got %q: %w", server, err)
+	}
+	if host == "" {
+		return fmt.Errorf("empty host in %q", server)
+	}
+	if _, err := net.LookupPort("udp", port); err != nil {
+		return fmt.Errorf("bad port in %q: %w", server, err)
+	}
+	return nil
 }
 
 func validateURL(raw string) error {
