@@ -13,11 +13,14 @@ Phase 1 (skeleton) is in place: configuration loading and validation, CLI
 flags and exit codes, and the OpenTelemetry bootstrap.
 
 Phase 2 (DNS checks) is in place: A/AAAA/CNAME lookups through a single
-configured upstream, with normalized and sorted answers. `-dry-run` logs the
-records each configured domain resolves to.
+configured upstream, with normalized and sorted answers.
 
-Reachability checks, state, diffing and Slack notifications are added in
-later phases.
+Phase 3 (reachability checks) is in place: HTTP(S) GET with configurable
+timeout, expected status codes and redirect handling, plus TLS certificate
+capture and expiry reporting. `-dry-run` logs both the records each domain
+resolves to and whether its URL is reachable.
+
+State, diffing and Slack notifications are added in later phases.
 
 ## Usage
 
@@ -50,6 +53,15 @@ between runs.
 | --- | --- | --- |
 | `dns.lookup` | span | One DNS record lookup. Attributes: `dns.domain`, `dns.record_type`, `dns.resolver`, `dns.result` (`ok`, `nxdomain`, `error`), `dns.records` (normalized answers; span-only). |
 | `dns_watch_checks_total` | counter | Lookups by `domain`, `record_type` and `result`. Record values never appear as metric labels. |
+| `HTTP GET` | span | One probe request (created by `otelhttp`). |
+| `tls.check` | span | Certificate expiry read; attribute `tls.expires_in_days`. |
+| `dns_watch_reachable` | gauge | 1/0 per `domain`, with `result` (`reachable`/`unreachable`) and `error_kind` (`timeout`, `dns`, `connect`, `tls`, `status`, `other`). |
+| `dns_watch_tls_expiry_days` | gauge | Days until certificate expiry per `domain`, when a certificate was seen. |
+
+## Continuous integration
+
+`.github/workflows/ci.yaml` runs on pushes to `main` and on pull requests:
+gofmt check, `go vet`, `go test -race` with coverage, and a binary build.
 
 ## OpenTelemetry
 

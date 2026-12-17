@@ -24,6 +24,7 @@ import (
 
 	"github.com/mikke/heimdall/internal/config"
 	"github.com/mikke/heimdall/internal/dns"
+	"github.com/mikke/heimdall/internal/httpcheck"
 	"github.com/mikke/heimdall/internal/telemetry"
 )
 
@@ -105,10 +106,18 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if *dryRun {
 		// A dry run reports what the checks observe and sends nothing; no
 		// state is written and no Slack request is made.
-		inst := dns.NewInstruments()
+		dnsInst := dns.NewInstruments()
+		httpInst := httpcheck.NewInstruments()
+		checker := httpcheck.New(httpcheck.Options{
+			Timeout:         cfg.HTTP.Timeout(),
+			ExpectedStatus:  cfg.HTTP.ExpectedStatus,
+			FollowRedirects: cfg.HTTP.FollowRedirectsEnabled(),
+			UserAgent:       cfg.HTTP.UserAgent,
+		})
+		now := time.Now()
 		for _, d := range cfg.Domains {
 			for _, rt := range d.RecordTypes {
-				res := inst.Lookup(ctx, resolver, d.Name, rt)
+				res := dnsInst.Lookup(ctx, resolver, d.Name, rt)
 				attrs := []any{"domain", d.Name, "record_type", rt, "status", string(res.Status)}
 				switch {
 				case res.Status == dns.StatusError:
@@ -116,6 +125,20 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 				default:
 					logger.Info("DNS lookup", append(attrs, "records", res.Records)...)
 				}
+			}
+			res := httpInst.Check(ctx, checker, d.Name, d.URL, now)
+			attrs := []any{"domain", d.Name, "url", d.URL, "reachable", res.Reachable, "status_code", res.StatusCode}
+			if res.Err != nil {
+				attrs = append(attrs, "error_kind", string(res.ErrorKind), "error", res.Err)
+			}
+			if cfg.HTTP.TLSCheckEnabled() && res.Cert != nil {
+				days := res.Cert.ExpiresIn(now).Hours() / 24
+				attrs = append(attrs, "tls_expires_in_days", days, "tls_expiring_soon", days < float64(cfg.HTTP.TLSWarnDays))
+			}
+			if res.Reachable {
+				logger.Info("HTTP check", attrs...)
+			} else {
+				logger.Warn("HTTP check failed", attrs...)
 			}
 		}
 	}

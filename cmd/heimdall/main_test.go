@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,6 +16,48 @@ import (
 
 // startFakeDNS runs a UDP DNS server that answers A queries for any name with
 // ip and returns NOERROR with no answers for everything else.
+func TestDryRunChecksReachability(t *testing.T) {
+	t.Setenv("OTEL_SDK_DISABLED", "true")
+	addr := startFakeDNS(t, "203.0.113.10")
+	okServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer okServer.Close()
+	badServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer badServer.Close()
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yaml")
+	cfg := "dns:\n  resolver: " + addr + "\ndomains:\n" +
+		"  - name: ok.example.com\n    record_types: [A]\n    url: " + okServer.URL + "\n" +
+		"  - name: bad.example.com\n    record_types: [A]\n    url: " + badServer.URL + "\n"
+	if err := os.WriteFile(path, []byte(cfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	code := run(context.Background(), []string{"-config", path, "-dry-run"}, &stdout, &stderr)
+	if code != exitOK {
+		t.Fatalf("exit = %d, want %d (stderr: %s)", code, exitOK, stderr.String())
+	}
+	out := stdout.String()
+	for _, want := range []string{
+		`"msg":"HTTP check"`,
+		`"domain":"ok.example.com"`,
+		`"reachable":true`,
+		`"msg":"HTTP check failed"`,
+		`"domain":"bad.example.com"`,
+		`"reachable":false`,
+		`"error_kind":"status"`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("stdout = %q, want it to contain %q", out, want)
+		}
+	}
+}
+
 func startFakeDNS(t *testing.T, ip string) string {
 	t.Helper()
 	pc, err := net.ListenPacket("udp", "127.0.0.1:0")

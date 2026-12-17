@@ -267,3 +267,15 @@ func validateURL(raw string) error {
 func (c *HTTPConfig) Timeout() time.Duration {
 	return time.Duration(c.TimeoutSeconds) * time.Second
 }
+
+// FollowRedirectsEnabled reports whether redirects should be followed.
+// Nil-safe on a zero HTTPConfig (follows redirects).
+func (c *HTTPConfig) FollowRedirectsEnabled() bool {
+	return c == nil || c.FollowRedirects == nil || *c.FollowRedirects
+}
+
+// TLSCheckEnabled reports whether certificate expiry should be checked.
+// Nil-safe on a zero HTTPConfig (checks certificates).
+func (c *HTTPConfig) TLSCheckEnabled() bool {
+	return c == nil || c.TLSCheck == nil || *c.TLSCheck
+}
