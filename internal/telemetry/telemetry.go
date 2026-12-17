@@ -43,6 +43,7 @@ const (
 	DNSScopeName       = "github.com/mikke/heimdall/internal/dns"
 	HTTPCheckScopeName = "github.com/mikke/heimdall/internal/httpcheck"
 	RunnerScopeName    = "github.com/mikke/heimdall/internal/runner"
+	SlackScopeName     = "github.com/mikke/heimdall/internal/slack"
 )
 
 // DefaultShutdownTimeout bounds how long Shutdown waits for exporters to flush.

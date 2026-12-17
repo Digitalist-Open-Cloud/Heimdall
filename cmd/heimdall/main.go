@@ -12,6 +12,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -23,7 +24,9 @@ import (
 	"time"
 
 	"github.com/mikke/heimdall/internal/config"
+	"github.com/mikke/heimdall/internal/diff"
 	"github.com/mikke/heimdall/internal/runner"
+	"github.com/mikke/heimdall/internal/slack"
 	"github.com/mikke/heimdall/internal/state"
 	"github.com/mikke/heimdall/internal/telemetry"
 )
@@ -90,8 +93,33 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}()
 
 	store := state.NewFileStore(cfg.StateFile)
+
+	var notifier runner.Notifier
+	if *dryRun {
+		// Dry runs never call the webhook; print what would have been sent.
+		notifier = runner.NotifierFunc(func(_ context.Context, events []diff.Event) error {
+			payload := slack.BuildPayload(events, cfg.Slack.Channel, "")
+			raw, err := json.MarshalIndent(payload, "", "  ")
+			if err != nil {
+				return err
+			}
+			fmt.Fprintf(stdout, "slack payload (dry run, not sent):\n%s\n", raw)
+			return nil
+		})
+	} else {
+		client, err := slack.NewFromConfig(cfg.Slack.WebhookURLEnv, cfg.Slack.Channel, os.Getenv)
+		if err != nil {
+			// A deployment that cannot alert must fail loudly: exit 2 with an
+			// explanation rather than running and silently dropping alerts.
+			logger.Error("slack is not configured", "error", err, "env", cfg.Slack.WebhookURLEnv)
+			return exitRuntime
+		}
+		notifier = client
+	}
+
 	runner, err := runner.New(cfg, store, logger, runner.Options{
-		DryRun: *dryRun,
+		DryRun:   *dryRun,
+		Notifier: notifier,
 		// Cooldown: one alert of each kind per domain per interval window.
 		Cooldown: time.Duration(cfg.IntervalMinutes) * time.Minute,
 	})

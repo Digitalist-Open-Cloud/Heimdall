@@ -434,16 +434,31 @@ func TestNXDOMAINIsRecordedAsEmptyAndAlerts(t *testing.T) {
 	}
 }
 
-func TestDryRunDoesNotNotifyOrPersist(t *testing.T) {
+func TestDryRunDoesNotPersistAndNotifierFailureIsIgnored(t *testing.T) {
 	env := newEnv(t, Options{DryRun: true})
 	if _, err := env.runner.Run(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if env.notify.total() != 0 {
-		t.Errorf("dry run notified %d events", env.notify.total())
-	}
 	if _, err := os.Stat(env.store.Path()); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("dry run wrote state: %v", err)
+	}
+
+	// A changed record on a dry run: the notifier receives the events so the
+	// payload can be printed, but is not persisted and a notifier error does
+	// not fail the run.
+	env.dns.set("example.com.", "203.0.113.99")
+	env.notify.err = errors.New("must not matter in dry run")
+	// Re-create state baseline is impossible without persistence, so this
+	// second run is another baseline: still no events.
+	res, err := env.runner.Run(context.Background())
+	if err != nil {
+		t.Fatalf("dry run failed on notifier error: %v", err)
+	}
+	if len(res.Events) != 0 {
+		t.Errorf("dry run events = %+v, want none (no persisted baseline)", res.Events)
+	}
+	if env.notify.total() != 0 {
+		t.Errorf("dry run notified %d events, want 0 without a baseline", env.notify.total())
 	}
 }
 

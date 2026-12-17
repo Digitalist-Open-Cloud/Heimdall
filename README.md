@@ -23,8 +23,28 @@ Phase 4 (state and diffing) is in place: each run loads `state_file`,
 compares the new observations with the last known state, emits change and
 transition events, and saves the new state atomically.
 
-Slack notifications are added in the next phase; until then events are logged
-and counted in metrics.
+Phase 5 (Slack) is in place: all events of a run are grouped into one Block
+Kit message posted to an incoming webhook, with the trace id in the footer.
+`-dry-run` prints the payload instead of sending it.
+
+## Slack
+
+Set `slack.webhook_url_env` (default `SLACK_WEBHOOK_URL`) to the name of the
+environment variable holding an incoming-webhook URL. In Kubernetes that is a
+`Secret` wired with `secretKeyRef`; the URL is never written to the config.
+
+- One message per run: every domain's events are grouped into sections in a
+  single Block Kit payload.
+- Each event renders as a line: ⚠️ DNS records changed (`+added` / `-removed`
+  per record type), 🔴 unreachable (HTTP status, error kind, error text), ✅
+  recovered, 🟡 TLS expiring, 🔴 TLS expired.
+- The footer carries the timestamp and, when a span is active, the trace id so
+  an alert can be matched to its trace.
+- A missing webhook URL is a startup error (exit 2), not a silently dropped
+  alert. A failed webhook call fails the run after state is saved, so the
+  change is not re-alerted forever by a Slack outage.
+- `-dry-run` prints the exact JSON payload to stdout and sends nothing; the
+  webhook URL is not required in dry-run mode.
 
 ## How a run decides to alert
 
@@ -135,6 +155,8 @@ auth:
 | `dns_watch_last_success_timestamp` | gauge | Unix time of the last successful run; the basis for a stale-job alert. |
 | `dns_watch_changes_total` | counter | DNS changes by `domain` and `record_type`. |
 | `dns_watch_slack_notifications_total` | counter | Alert delivery attempts by `kind` and `result` (`sent`, `failed`, `dry_run`). |
+| `slack.post` | span | The webhook HTTP request (created by `otelhttp`). |
+| `slack.notify` | span | Formatting and sending one message; attribute `slack.events`. |
 
 ## Continuous integration
 

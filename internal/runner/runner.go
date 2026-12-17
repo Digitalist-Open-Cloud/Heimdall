@@ -251,6 +251,9 @@ func (r *Runner) Run(ctx context.Context) (Result, error) {
 	// --- Alert --------------------------------------------------------------
 	if len(allEvents) > 0 && r.opts.Notifier != nil {
 		if r.opts.DryRun {
+			// Dry runs call the notifier so the caller can print the payload,
+			// but never send: the notifier in charge knows it is a dry run.
+			_ = r.opts.Notifier.Notify(ctx, allEvents)
 			r.recordNotifications(ctx, allEvents, "dry_run")
 		} else if err := r.opts.Notifier.Notify(ctx, allEvents); err != nil {
 			res.NotifyErr = fmt.Errorf("notify: %w", err)

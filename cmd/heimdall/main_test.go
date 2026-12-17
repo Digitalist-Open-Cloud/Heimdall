@@ -225,6 +225,7 @@ func TestDryRunChecksReachability(t *testing.T) {
 
 func TestRunSupportsDNSOnlyDomains(t *testing.T) {
 	t.Setenv("OTEL_SDK_DISABLED", "true")
+	t.Setenv("SLACK_WEBHOOK_URL", "https://hooks.slack.com/services/T/B/S")
 	addr := startFakeDNS(t, "203.0.113.10")
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config.yaml")
@@ -251,8 +252,82 @@ func TestRunSupportsDNSOnlyDomains(t *testing.T) {
 	}
 }
 
+func TestRunRequiresSlackWebhook(t *testing.T) {
+	t.Setenv("OTEL_SDK_DISABLED", "true")
+	t.Setenv("SLACK_WEBHOOK_URL", "")
+	_ = os.Unsetenv("SLACK_WEBHOOK_URL")
+	addr := startFakeDNS(t, "203.0.113.10")
+	urlSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer urlSrv.Close()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yaml")
+	cfg := "dns:\n  resolver: " + addr + "\nstate_file: " + filepath.Join(dir, "state.json") +
+		"\ndomains:\n  - name: example.com\n    record_types: [A]\n    url: " + urlSrv.URL + "\n"
+	if err := os.WriteFile(path, []byte(cfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	code := run(context.Background(), []string{"-config", path}, &stdout, &stderr)
+	if code != exitRuntime {
+		t.Fatalf("exit = %d, want %d (stderr: %s)", code, exitRuntime, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "slack is not configured") {
+		t.Errorf("stdout = %q, want slack configuration error logged", stdout.String())
+	}
+}
+
+func TestDryRunPrintsSlackPayloadWithoutSending(t *testing.T) {
+	t.Setenv("OTEL_SDK_DISABLED", "true")
+	t.Setenv("SLACK_WEBHOOK_URL", "")
+	addr := startFakeDNS(t, "203.0.113.10")
+	urlSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer urlSrv.Close()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yaml")
+	statePath := filepath.Join(dir, "state.json")
+	cfg := "dns:\n  resolver: " + addr + "\nstate_file: " + statePath +
+		"\ndomains:\n  - name: example.com\n    record_types: [A]\n    url: " + urlSrv.URL + "\n"
+	if err := os.WriteFile(path, []byte(cfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// First a real run seeds the baseline state.
+	var stdout, stderr bytes.Buffer
+	t.Setenv("SLACK_WEBHOOK_URL", "https://hooks.slack.com/services/T/B/S")
+	if code := run(context.Background(), []string{"-config", path}, &stdout, &stderr); code != exitOK {
+		t.Fatalf("seed run exit = %d (stderr: %s)", code, stderr.String())
+	}
+
+	// Change the record and dry-run: the payload is printed, nothing is sent.
+	addr2 := startFakeDNS(t, "203.0.113.99")
+	cfg2 := strings.Replace(cfg, addr, addr2, 1)
+	if err := os.WriteFile(path, []byte(cfg2), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := run(context.Background(), []string{"-config", path, "-dry-run"}, &stdout, &stderr); code != exitOK {
+		t.Fatalf("dry-run exit = %d (stderr: %s)", code, stderr.String())
+	}
+	out := stdout.String()
+	if !strings.Contains(out, "slack payload (dry run, not sent)") {
+		t.Errorf("stdout = %q, want dry-run payload", out)
+	}
+	for _, want := range []string{`"blocks"`, "DNS records changed", "203.0.113.99", "203.0.113.10"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("payload missing %q in %q", want, out)
+		}
+	}
+}
+
 func TestRunPersistsStateAndAlertsOnChange(t *testing.T) {
 	t.Setenv("OTEL_SDK_DISABLED", "true")
+	t.Setenv("SLACK_WEBHOOK_URL", "https://hooks.slack.com/services/T/B/S")
 	addr := startFakeDNS(t, "203.0.113.10")
 	urlSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)

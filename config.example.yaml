@@ -15,7 +15,9 @@ dns:
   timeout_seconds: 5
 
 slack:
+  # Name of the env var holding the incoming-webhook URL (from a Secret).
   webhook_url_env: SLACK_WEBHOOK_URL
+  # Optional: override the webhook's channel.
   # channel: "#ops-alerts"
 
 http:
