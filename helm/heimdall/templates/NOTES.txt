@@ -1,0 +1,28 @@
+Heimdall is installed as CronJob/{{ include "heimdall.fullname" . }} in namespace {{ .Release.Namespace }}.
+
+{{- if and (not .Values.slack.secret.existingSecret) (not .Values.slack.secret.value) }}
+1. The Slack webhook URL was not provided at install time. Create or patch the Secret:
+
+   kubectl -n {{ .Release.Namespace }} create secret generic {{ include "heimdall.slackSecretName" . }} \
+     --from-literal={{ .Values.slack.secret.key }}='https://hooks.slack.com/services/...'
+
+   (or pass --set slack.secret.value=... / slack.secret.existingSecret=... next time)
+{{- end }}
+
+2. Trigger a first run and watch the logs:
+
+   kubectl -n {{ .Release.Namespace }} create job --from=cronjob/{{ include "heimdall.fullname" . }} {{ include "heimdall.fullname" . }}-manual-1
+   kubectl -n {{ .Release.Namespace }} logs -f job/{{ include "heimdall.fullname" . }}-manual-1
+
+   The first run only records a baseline. A second run with nothing changed
+   must stay silent: that proves the persistent state works.
+
+{{- if not .Values.persistence.enabled }}
+
+WARNING: persistence.enabled=false — every run will be a first run and no
+DNS change or recovery will ever be detected. Mount a PVC (or an existing
+claim via persistence.existingClaim) for real use.
+{{- end }}
+
+3. Schedule ({{ .Values.schedule }}) must match config.intervalMinutes ({{ .Values.config.intervalMinutes }});
+   the alert cooldown is derived from intervalMinutes.

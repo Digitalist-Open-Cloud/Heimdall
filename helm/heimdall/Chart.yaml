@@ -1,0 +1,16 @@
+apiVersion: v2
+name: heimdall
+description: >-
+  Run Heimdall on Kubernetes as a CronJob: watch DNS records, HTTP(S)
+  reachability and TLS expiry for a list of domains and alert to Slack.
+type: application
+version: 0.1.0
+appVersion: "0.2"
+home: https://github.com/Digitalist-Open-Cloud/Heimdall
+sources:
+  - https://github.com/Digitalist-Open-Cloud/Heimdall
+keywords:
+  - dns
+  - monitoring
+  - slack
+  - opentelemetry

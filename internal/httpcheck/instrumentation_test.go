@@ -222,6 +222,31 @@ func TestInstrumentsAuthNeverAppearsInTelemetry(t *testing.T) {
 	}
 }
 
+func TestInstrumentsRecordsFailureStage(t *testing.T) {
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		<-release
+	}))
+	defer func() {
+		close(release)
+		srv.Close()
+	}()
+
+	inst, rec, _ := newTestInstruments(t)
+	checker := New(Options{Timeout: 100 * time.Millisecond, ExpectedStatus: []int{200}})
+	res := inst.Check(context.Background(), checker, "example.com", srv.URL, time.Now())
+	if res.ErrorKind != ErrTimeout || res.Stage != StageResponse {
+		t.Fatalf("Check = %+v, want timeout at response stage", res)
+	}
+	tlsSpans := spansNamed(rec.Ended(), SpanTLSCheck)
+	if len(tlsSpans) != 1 {
+		t.Fatalf("tls.check spans = %d, want 1", len(tlsSpans))
+	}
+	if v, ok := attrValue(tlsSpans[0].Attributes(), "http.failure_stage"); !ok || v.AsString() != string(StageResponse) {
+		t.Errorf("http.failure_stage = %v, want %q", v, StageResponse)
+	}
+}
+
 func TestInstrumentsNil(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)

@@ -2,11 +2,12 @@
 /heimdall
 /bin/
 
-# Local state and scratch files
+# Local state, files and scratch files
 state.json
 *.test
 *.out
 coverage.txt
+overrides.yaml
 
 # Editors / OS
 .DS_Store

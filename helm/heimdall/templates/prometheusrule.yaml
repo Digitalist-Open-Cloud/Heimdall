@@ -1,0 +1,79 @@
+{{- if .Values.prometheusRule.enabled }}
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: {{ include "heimdall.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "heimdall.labels" . | nindent 4 }}
+    {{- with .Values.prometheusRule.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  groups:
+    - name: heimdall.rules
+      rules:
+        # The CronJob stopped running, or the last run failed.
+        - alert: HeimdallJobStale
+          expr: |
+            time() - dns_watch_last_success_timestamp > {{ .Values.prometheusRule.staleAfterSeconds }}
+          for: {{ .Values.prometheusRule.staleFor }}
+          labels:
+            severity: critical
+            service: heimdall
+          annotations:
+            summary: "Heimdall has not completed a successful run in {{ .Values.prometheusRule.staleAfterSeconds }} seconds"
+            description: >-
+              dns_watch_last_success_timestamp is stale (the CronJob runs on
+              {{ .Values.schedule }}). Check the CronJob and its pod logs: the
+              job may be failing, stuck on its PVC, or unable to reach the DNS
+              resolver, Slack or the collector.
+
+        # A domain URL is unreachable right now (recorded even if Slack failed).
+        - alert: HeimdallDomainUnreachable
+          expr: dns_watch_reachable == 0
+          for: {{ .Values.prometheusRule.unreachableFor }}
+          labels:
+            severity: critical
+            service: heimdall
+          annotations:
+            summary: "{{`{{ $labels.domain }}`}} is unreachable ({{`{{ $labels.error_kind }}`}})"
+            description: >-
+              Heimdall's last probe of {{`{{ $labels.domain }}`}} failed with
+              error_kind={{`{{ $labels.error_kind }}`}}.
+
+        # Certificate inside the warning window.
+        - alert: HeimdallTLSExpiringSoon
+          expr: dns_watch_tls_expiry_days < {{ .Values.prometheusRule.tlsWarnDays }}
+          for: 1h
+          labels:
+            severity: warning
+            service: heimdall
+          annotations:
+            summary: "TLS certificate for {{`{{ $labels.domain }}`}} expires in {{`{{ $value | printf \"%.1f\" }}`}} days"
+
+        # Certificate already expired.
+        - alert: HeimdallTLSExpired
+          expr: dns_watch_tls_expiry_days <= 0
+          for: 5m
+          labels:
+            severity: critical
+            service: heimdall
+          annotations:
+            summary: "TLS certificate for {{`{{ $labels.domain }}`}} has expired"
+
+        # Slack webhook delivery is failing even though the checks run.
+        - alert: HeimdallSlackDeliveryFailing
+          expr: |
+            increase(dns_watch_slack_notifications_total{result="failed"}[15m]) > 0
+          for: 5m
+          labels:
+            severity: warning
+            service: heimdall
+          annotations:
+            summary: "Heimdall failed to deliver Slack alerts"
+            description: >-
+              The webhook returned an error within the last 15 minutes. Alerts
+              for changes detected in that window were not delivered to Slack
+              (state was still saved, so those changes will not be re-alerted).
+{{- end }}

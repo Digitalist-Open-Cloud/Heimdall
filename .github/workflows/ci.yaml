@@ -64,3 +64,24 @@ jobs:
         run: |
           ./bin/heimdall -version
           ! ./bin/heimdall -config /definitely/not/here.yaml
+
+  helm:
+    name: Lint and render Helm chart
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: azure/setup-helm@v4
+        with:
+          version: "3.18.x"
+
+      - name: Lint chart
+        run: helm lint deploy/helm/heimdall --strict
+
+      - name: Render default values
+        run: helm template heimdall deploy/helm/heimdall --namespace heimdall > rendered.yaml
+
+      - name: Validate manifest schemas
+        uses: docker://ghcr.io/yannh/kubeconform:v0.6.7
+        with:
+          args: -strict -summary -ignore-missing-schemas rendered.yaml

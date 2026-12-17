@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -51,6 +52,24 @@ func (c Certificate) ExpiresIn(now time.Time) time.Duration {
 	return c.NotAfter.Sub(now)
 }
 
+// Stage is the point a probe reached before failing. On a timeout it tells
+// whether the dial, the TLS handshake or waiting for the response hung —
+// e.g. a silently dropped TCP SYN (firewall/NetworkPolicy) looks like a dial
+// timeout, while an overloaded server looks like a response timeout.
+type Stage string
+
+const (
+	// StageNone means no failure (or a failure before any stage began).
+	StageNone Stage = ""
+	// StageDial means the error occurred while resolving/connecting.
+	StageDial Stage = "dial"
+	// StageTLS means the error occurred during the TLS handshake.
+	StageTLS Stage = "tls"
+	// StageResponse means the request was sent and the response was awaited
+	// (or the body was being read).
+	StageResponse Stage = "response"
+)
+
 // Result is the outcome of one probe.
 type Result struct {
 	// Reachable is true when the request completed and the status code was
@@ -62,6 +81,8 @@ type Result struct {
 	FinalURL string
 	// ErrorKind classifies a failure; ErrNone on success.
 	ErrorKind ErrorKind
+	// Stage is how far the request got before ErrorKind occurred.
+	Stage Stage
 	// Err is the underlying error; nil on success.
 	Err error
 	// Cert is the leaf certificate when the final URL is HTTPS and a
@@ -177,12 +198,13 @@ func (c *Checker) check(ctx context.Context, rawURL string, probe Probe) Result 
 	defer cancel()
 
 	captured := &certCapture{}
+	stage := &stageTracker{}
 	base := &http.Transport{
 		Proxy: nil,
-		DialContext: (&net.Dialer{
+		DialContext: stage.wrapDial((&net.Dialer{
 			Timeout:   c.opts.Timeout,
 			KeepAlive: 30 * time.Second,
-		}).DialContext,
+		}).DialContext),
 		TLSHandshakeTimeout:   c.opts.Timeout,
 		ResponseHeaderTimeout: c.opts.Timeout,
 		DisableKeepAlives:     true,
@@ -194,7 +216,10 @@ func (c *Checker) check(ctx context.Context, rawURL string, probe Probe) Result 
 			// the handshake. Every error the default verifier would report is
 			// returned, so security is unchanged.
 			InsecureSkipVerify: true, //nolint:gosec // verified manually in verifyTLS
-			VerifyConnection:   c.verifyTLS(captured),
+			// VerifyConnection runs before the TLS handshake is considered
+			// complete, so touching the stage here records "tls" as the
+			// current phase once a TCP connection exists.
+			VerifyConnection: c.verifyTLS(captured, stage),
 		},
 	}
 	var transport http.RoundTripper = base
@@ -219,7 +244,7 @@ func (c *Checker) check(ctx context.Context, rawURL string, probe Probe) Result 
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return Result{ErrorKind: classify(err), Err: err, Cert: captured.cert}
+		return Result{ErrorKind: classify(err), Stage: stage.current(), Err: err, Cert: captured.cert}
 	}
 	defer func() { _ = resp.Body.Close() }()
 
@@ -317,10 +342,50 @@ func classify(err error) ErrorKind {
 	return ErrOther
 }
 
+// stageTracker records how far a probe got. Transport callbacks run on the
+// request goroutine (or at least before Do returns on error), so a plain
+// field updated under a mutex is enough.
+//
+// The base transport always dials plain TCP; net/http wraps the connection
+// in TLS afterwards for https URLs, which runs VerifyConnection and moves
+// the stage to StageTLS. A plain-HTTP request never does, so the stage stays
+// StageDial while connecting and becomes StageResponse on the first write.
+type stageTracker struct {
+	mu    sync.Mutex
+	stage Stage
+}
+
+func (s *stageTracker) set(st Stage) {
+	s.mu.Lock()
+	s.stage = st
+	s.mu.Unlock()
+}
+
+func (s *stageTracker) current() Stage {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.stage
+}
+
+// wrapDial marks the dial stage before connecting and moves to the response
+// stage once a connection is established (tls moves it further for https).
+func (s *stageTracker) wrapDial(dial func(context.Context, string, string) (net.Conn, error)) func(context.Context, string, string) (net.Conn, error) {
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		s.set(StageDial)
+		conn, err := dial(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		s.set(StageResponse)
+		return conn, nil
+	}
+}
+
 // verifyTLS records the leaf certificate and then verifies the chain and
 // hostname exactly as crypto/tls would with normal verification enabled.
-func (c *Checker) verifyTLS(captured *certCapture) func(tls.ConnectionState) error {
+func (c *Checker) verifyTLS(captured *certCapture, stage *stageTracker) func(tls.ConnectionState) error {
 	return func(cs tls.ConnectionState) error {
+		stage.set(StageTLS)
 		if len(cs.PeerCertificates) == 0 {
 			return errors.New("tls: server presented no certificate")
 		}

@@ -1,0 +1,102 @@
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ include "heimdall.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "heimdall.labels" . | nindent 4 }}
+spec:
+  schedule: {{ .Values.schedule | quote }}
+  {{- if .Values.timeZone }}
+  timeZone: {{ .Values.timeZone | quote }}
+  {{- end }}
+  concurrencyPolicy: {{ .Values.concurrencyPolicy }}
+  startingDeadlineSeconds: {{ .Values.startingDeadlineSeconds }}
+  successfulJobsHistoryLimit: {{ .Values.successfulJobsHistoryLimit }}
+  failedJobsHistoryLimit: {{ .Values.failedJobsHistoryLimit }}
+  jobTemplate:
+    spec:
+      backoffLimit: {{ .Values.job.backoffLimit }}
+      activeDeadlineSeconds: {{ .Values.job.activeDeadlineSeconds }}
+      template:
+        metadata:
+          labels:
+            {{- include "heimdall.labels" . | nindent 12 }}
+            {{- with .Values.job.podLabels }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- with .Values.job.podAnnotations }}
+          annotations:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+        spec:
+          serviceAccountName: {{ include "heimdall.serviceAccountName" . }}
+          automountServiceAccountToken: {{ .Values.serviceAccount.automountServiceAccountToken }}
+          restartPolicy: Never
+          {{- with .Values.imagePullSecrets }}
+          imagePullSecrets:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          securityContext:
+            {{- toYaml .Values.podSecurityContext | nindent 12 }}
+          containers:
+            - name: heimdall
+              image: {{ include "heimdall.image" . | quote }}
+              imagePullPolicy: {{ .Values.image.pullPolicy }}
+              args: ["-config", "/etc/heimdall/config.yaml"]
+              securityContext:
+                {{- toYaml .Values.securityContext | nindent 16 }}
+              resources:
+                {{- toYaml .Values.resources | nindent 16 }}
+              env:
+                - name: HEIMDALL_CONFIG
+                  value: /etc/heimdall/config.yaml
+                {{- if .Values.opentelemetry.enabled }}
+                - name: OTEL_SERVICE_NAME
+                  value: {{ default (include "heimdall.name" .) .Values.opentelemetry.serviceName | quote }}
+                {{- if .Values.opentelemetry.resourceAttributes }}
+                - name: OTEL_RESOURCE_ATTRIBUTES
+                  value: {{ .Values.opentelemetry.resourceAttributes | quote }}
+                {{- end }}
+                {{- if .Values.opentelemetry.endpoint }}
+                - name: OTEL_EXPORTER_OTLP_ENDPOINT
+                  value: {{ .Values.opentelemetry.endpoint | quote }}
+                - name: OTEL_EXPORTER_OTLP_PROTOCOL
+                  value: grpc
+                - name: OTEL_EXPORTER_OTLP_INSECURE
+                  value: {{ .Values.opentelemetry.insecure | quote }}
+                {{- end }}
+                {{- end }}
+                - name: {{ .Values.config.slack.webhookURLEnv }}
+                  valueFrom:
+                    secretKeyRef:
+                      name: {{ include "heimdall.slackSecretName" . }}
+                      key: {{ .Values.slack.secret.key }}
+                      optional: false
+                {{- with .Values.extraEnv }}
+                {{- toYaml . | nindent 16 }}
+                {{- end }}
+              volumeMounts:
+                - name: config
+                  mountPath: /etc/heimdall
+                  readOnly: true
+                {{- if .Values.persistence.enabled }}
+                - name: state
+                  mountPath: {{ .Values.persistence.mountPath }}
+                {{- end }}
+                - name: tmp
+                  mountPath: /tmp
+          volumes:
+            - name: config
+              configMap:
+                name: {{ include "heimdall.fullname" . }}-config
+                items:
+                  - key: config.yaml
+                    path: config.yaml
+            {{- if .Values.persistence.enabled }}
+            - name: state
+              persistentVolumeClaim:
+                claimName: {{ include "heimdall.pvcName" . }}
+            {{- end }}
+            - name: tmp
+              emptyDir: {}

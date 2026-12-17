@@ -140,6 +140,85 @@ func TestCheckTimeout(t *testing.T) {
 	}
 }
 
+func TestCheckStageResponseTimeout(t *testing.T) {
+	// The server accepts and reads the request but never answers: the hang is
+	// waiting for the response, not dialling.
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		<-release
+	}))
+	defer func() {
+		close(release)
+		srv.Close()
+	}()
+	c := New(Options{Timeout: 100 * time.Millisecond, ExpectedStatus: []int{200}})
+	res := c.Check(context.Background(), srv.URL)
+	if res.ErrorKind != ErrTimeout {
+		t.Fatalf("ErrorKind = %q, want timeout (err: %v)", res.ErrorKind, res.Err)
+	}
+	if res.Stage != StageResponse {
+		t.Errorf("Stage = %q, want %q", res.Stage, StageResponse)
+	}
+}
+
+func TestCheckStageDialTimeout(t *testing.T) {
+	// A local dialer that blocks simulates a silently dropped SYN (firewall
+	// or NetworkPolicy): the dial never completes within the timeout.
+	// Use TEST-NET-1 (RFC 5737), which is not routed; on hosts where that is
+	// rejected immediately the test still sees a dial-stage failure.
+	c := New(Options{Timeout: 200 * time.Millisecond, ExpectedStatus: []int{200}})
+	res := c.Check(context.Background(), "http://192.0.2.1:81/")
+	if res.ErrorKind == ErrNone {
+		t.Skip("TEST-NET-1 unexpectedly reachable on this host")
+	}
+	if res.Stage != StageDial {
+		t.Errorf("Stage = %q, want %q (err: %v)", res.Stage, StageDial, res.Err)
+	}
+}
+
+func TestCheckStageDialRefused(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+
+	res := newChecker(200).Check(context.Background(), "http://"+addr+"/")
+	if res.ErrorKind != ErrConnect {
+		t.Fatalf("ErrorKind = %q, want connect (err: %v)", res.ErrorKind, res.Err)
+	}
+	if res.Stage != StageDial {
+		t.Errorf("Stage = %q, want %q", res.Stage, StageDial)
+	}
+}
+
+func TestCheckStageTLSOnVerificationError(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+	// No trusted roots: the certificate fails verification.
+	res := newChecker(200).Check(context.Background(), srv.URL)
+	if res.ErrorKind != ErrTLS {
+		t.Fatalf("ErrorKind = %q, want tls (err: %v)", res.ErrorKind, res.Err)
+	}
+	if res.Stage != StageTLS {
+		t.Errorf("Stage = %q, want %q", res.Stage, StageTLS)
+	}
+}
+
+func TestCheckSuccessHasNoStage(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+	res := newChecker(200).Check(context.Background(), srv.URL)
+	if res.Stage != StageNone {
+		t.Errorf("Stage = %q, want empty on success", res.Stage)
+	}
+}
+
 func TestCheckBadHost(t *testing.T) {
 	res := newChecker(200).Check(context.Background(), "http://invalid.invalid/")
 	if res.Reachable || res.ErrorKind != ErrDNS {

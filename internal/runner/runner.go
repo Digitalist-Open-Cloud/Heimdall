@@ -357,8 +357,13 @@ func (r *Runner) observe(ctx context.Context, d config.Domain, now time.Time) (o
 	obs.Reachability = &probe
 	obs.Cert = probe.Cert
 	if !probe.Reachable {
-		r.log.Warn("HTTP check failed", "domain", name, "url", d.URL,
-			"status_code", probe.StatusCode, "error_kind", string(probe.ErrorKind), "error", probe.Err)
+		attrs := []any{"domain", name, "url", d.URL,
+			"status_code", probe.StatusCode, "error_kind", string(probe.ErrorKind)}
+		if probe.Stage != httpcheck.StageNone {
+			attrs = append(attrs, "stage", string(probe.Stage))
+		}
+		attrs = append(attrs, "error", probe.Err)
+		r.log.Warn("HTTP check failed", attrs...)
 	}
 	return obs, dnsErrs, answered == 0 && len(d.RecordTypes) > 0
 }

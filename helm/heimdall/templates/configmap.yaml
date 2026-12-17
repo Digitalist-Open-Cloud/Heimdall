@@ -1,0 +1,37 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "heimdall.fullname" . }}-config
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "heimdall.labels" . | nindent 4 }}
+data:
+  config.yaml: |
+    interval_minutes: {{ .Values.config.intervalMinutes }}
+    state_file: {{ include "heimdall.stateFile" . | quote }}
+    log_level: {{ .Values.config.logLevel | quote }}
+
+    dns:
+      resolver: {{ .Values.config.dns.resolver | quote }}
+      timeout_seconds: {{ .Values.config.dns.timeoutSeconds }}
+
+    slack:
+      webhook_url_env: {{ .Values.config.slack.webhookURLEnv | quote }}
+{{- if .Values.config.slack.channel }}
+      channel: {{ .Values.config.slack.channel | quote }}
+{{- end }}
+
+    http:
+      timeout_seconds: {{ default 10 .Values.config.http.timeoutSeconds }}
+      expected_status: [{{ join ", " (default (list 200 204 301 302) .Values.config.http.expectedStatus) }}]
+      follow_redirects: {{ .Values.config.http.followRedirects }}
+      tls_check: {{ .Values.config.http.tlsCheck }}
+      tls_warn_days: {{ .Values.config.http.tlsWarnDays }}
+{{- if .Values.config.http.userAgent }}
+      user_agent: {{ .Values.config.http.userAgent | quote }}
+{{- end }}
+
+    domains:
+{{- range .Values.config.domains }}
+{{ include "heimdall.domainYAML" . | indent 6 }}
+{{- end }}

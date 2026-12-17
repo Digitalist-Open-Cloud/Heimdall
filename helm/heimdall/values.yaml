@@ -1,0 +1,209 @@
+# Heimdall Helm values.
+#
+# Everything is rendered from this file; see templates/ for the manifests.
+# Immutable object names (ServiceAccount, CronJob, PVC, ConfigMap, NetworkPolicy)
+# are derived from the release's fullname and cannot be renamed in place.
+
+nameOverride: ""
+fullnameOverride: ""
+
+image:
+  repository: digitalist/heimdall
+  # Empty defaults to .Chart.AppVersion so the image tracks the chart's
+  # appVersion. Pin a tag or digest (e.g. "@sha256:...") in production.
+  tag: ""
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+serviceAccount:
+  create: true
+  name: ""
+  # Heimdall never calls the Kubernetes API.
+  automountServiceAccountToken: false
+
+# CronJob schedule. Keep it in step with config.intervalMinutes: the alert
+# cooldown is derived from intervalMinutes.
+schedule: "*/5 * * * *"
+timeZone: Etc/UTC
+concurrencyPolicy: Forbid
+startingDeadlineSeconds: 120
+successfulJobsHistoryLimit: 3
+failedJobsHistoryLimit: 3
+
+job:
+  backoffLimit: 2
+  activeDeadlineSeconds: 120
+  # Extra labels/annotations for the Job pod template.
+  podAnnotations: {}
+  podLabels: {}
+
+resources:
+  requests:
+    cpu: 10m
+    memory: 32Mi
+  limits:
+    memory: 128Mi
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 65532
+  runAsGroup: 65532
+  fsGroup: 65532
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop: ["ALL"]
+
+# Persistent volume for state.json. Every run is a fresh pod, so the state
+# must survive between runs. ReadWriteOncePod needs Kubernetes 1.29+; use
+# ReadWriteOnce on older clusters (concurrencyPolicy: Forbid already
+# prevents concurrent runs).
+persistence:
+  enabled: true
+  # Name of an existing PVC. Empty creates one from the settings below.
+  existingClaim: ""
+  accessModes:
+    - ReadWriteOncePod
+  storageClassName: ""
+  size: 1Mi
+  mountPath: /var/lib/heimdall
+
+# Heimdall's own configuration, rendered into a ConfigMap as config.yaml.
+# Secrets are never placed here: slack.webhookURLEnv and each domain's
+# auth.*_env name environment variables injected below.
+config:
+  intervalMinutes: 5
+  # Empty defaults to <persistence.mountPath>/state.json.
+  stateFile: ""
+  logLevel: info
+
+  dns:
+    # One fixed upstream so answers compare across runs. Use your cluster
+    # resolver (e.g. CoreDNS ClusterIP:53) to avoid public egress.
+    resolver: 1.1.1.1:53
+    timeoutSeconds: 5
+
+  slack:
+    # Name of the env var holding the webhook URL (see slack.secret below).
+    webhookURLEnv: SLACK_WEBHOOK_URL
+    # Optional: override the webhook's channel.
+    channel: ""
+
+  http:
+    expectedStatus: [200, 204, 301, 302]
+    followRedirects: true
+    tlsCheck: true
+    tlsWarnDays: 14
+    userAgent: ""
+
+  # List of domains. Each entry:
+  #   name: example.com
+  #   recordTypes: [A, AAAA, CNAME]        # A, AAAA, CNAME
+  #   url: https://example.com/            # optional; omit for DNS-only
+  #   expectedStatus: [200, 401]           # optional per-domain override
+  #   auth:                                # optional; env var NAMES, not values
+  #     type: basic                        # basic | bearer | header
+  #     username: monitor
+  #     passwordEnv: INTERNAL_PASSWORD
+  #   # type: bearer / tokenEnv: API_TOKEN
+  #   # type: header / header: X-Api-Key / valueEnv: PARTNER_API_KEY
+  domains:
+    - name: example.com
+      recordTypes: [A, AAAA, CNAME]
+      url: https://example.com/
+    - name: mail.example.org
+      recordTypes: [A, AAAA, CNAME]
+
+# Extra environment variables for the container, e.g. probe credentials.
+# Values are usually secretKeyRef entries pointing at the Secret created by
+# the release (or an existing one via secret.existingSecret). Example:
+#
+#   extraEnv:
+#     - name: INTERNAL_PASSWORD
+#       valueFrom:
+#         secretKeyRef:
+#           name: heimdall-secrets    # or the release's generated name
+#           key: INTERNAL_PASSWORD
+extraEnv: []
+
+# Slack webhook URL. By default the chart creates a Secret with a single
+# SLACK_WEBHOOK_URL key. Prefer passing the value at install time:
+#   --set slack.secret.value='https://hooks.slack.com/services/...'
+# or point at a Secret managed outside the chart with existingSecret.
+slack:
+  secret:
+    # Name of an existing Secret to read SLACK_WEBHOOK_URL from. When set,
+    # no Secret is created and create/value are ignored.
+    existingSecret: ""
+    # Key inside the Secret, matching config.slack.webhookURLEnv.
+    key: SLACK_WEBHOOK_URL
+    # Value for the generated Secret. Leave empty to create the Secret
+    # without the key and patch it later (never commit a real URL).
+    value: ""
+    # Extra keys for the generated Secret (per-domain credentials, ...).
+    extra: {}
+
+opentelemetry:
+  enabled: true
+  # Set to your collector's OTLP/gRPC endpoint to enable export. Empty
+  # disables OTLP export: Heimdall logs JSON to stdout and runs normally.
+  endpoint: ""
+  insecure: true
+  serviceName: ""
+  resourceAttributes: ""
+
+networkPolicy:
+  enabled: true
+  # Cluster DNS: the pod's /etc/resolv.conf points at the kube-dns/CoreDNS
+  # ClusterIP, and the Go HTTP client is what resolves probe hostnames and
+  # the Slack webhook host. Without this rule DNS from the pod times out
+  # (probe fails with error_kind=dns, stage=dial). Matched by namespace and
+  # pod label so it works whatever the ClusterIP is.
+  clusterDNS:
+    enabled: true
+    namespaceSelector:
+      kubernetes.io/metadata.name: kube-system
+    podSelector:
+      k8s-app: kube-dns
+  # Additional CIDRs allowed on ports 53/udp+tcp, e.g. public resolvers
+  # (Cloudflare/Google) used for config.dns.resolver, or a non-kube-dns
+  # CoreDNS ClusterIP.
+  dnsCIDRs:
+    - 1.1.1.1/32
+    - 1.0.0.1/32
+    - 8.8.8.8/32
+    - 8.8.4.4/32
+  # Ports allowed to public addresses for probes and the Slack webhook.
+  publicPorts: [443, 80]
+  # CIDRs excluded from the probe/webhook rule. Only the cloud metadata
+  # address is excluded by default: some CNIs evaluate this rule against
+  # masqueraded or node addresses, and excluding 10/8, 172.16/12, 192.168/16
+  # broke probes to public sites on such clusters (SYN dropped, timeout).
+  # Add private ranges here only if you do NOT need to probe internal hosts.
+  publicExcept:
+    - 169.254.169.254/32
+  # Namespace(s) the OTLP collector runs in: egress 4317 is allowed there.
+  otelNamespaceSelector:
+    kubernetes.io/metadata.name: observability
+  otelPort: 4317
+  # Extra egress rules appended verbatim.
+  extraEgress: []
+
+# Alerting rules for Prometheus Operator (PrometheusRule CRD). Disable if
+# the operator is not installed.
+prometheusRule:
+  enabled: false
+  # Labels added to the PrometheusRule (match your Prometheus ruleSelector).
+  labels: {}
+  # Thresholds.
+  staleAfterSeconds: 900
+  staleFor: 5m
+  unreachableFor: 2m
+  tlsWarnDays: 14
+
+# Create the namespace? Usually the release namespace already exists.
+createNamespace: false

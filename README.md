@@ -65,7 +65,10 @@ between runs).
 - **Reachability:** only domains with a `url` are probed. Alerts fire only on a
   transition — reachable → unreachable (`unreachable`, with status code and
   error kind) and unreachable → reachable (`recovered`). Repeated failing runs
-  do not re-alert.
+  do not re-alert. A failed probe logs `stage` next to `error_kind`: `dial`
+  means the TCP connection never completed (firewall/NetworkPolicy drops the
+  SYN), `tls` the handshake failed, `response` the server accepted but did not
+  answer in time.
 - **TLS:** a certificate enters the warning window (`tls_expiring`, within
   `http.tls_warn_days`) or has expired (`tls_expired`); `http.tls_check: false`
   disables both.
@@ -147,7 +150,7 @@ auth:
 | `dns.lookup` | span | One DNS record lookup. Attributes: `dns.domain`, `dns.record_type`, `dns.resolver`, `dns.result` (`ok`, `nxdomain`, `error`), `dns.records` (normalized answers; span-only). |
 | `dns_watch_checks_total` | counter | Lookups by `domain`, `record_type` and `result`. Record values never appear as metric labels. |
 | `HTTP GET` | span | One probe request (created by `otelhttp`). |
-| `tls.check` | span | Certificate expiry read; attribute `tls.expires_in_days`. |
+| `tls.check` | span | Certificate expiry read; attributes `tls.expires_in_days`, `http.auth_configured`, and on failure `http.failure_stage` (`dial`, `tls`, `response`). |
 | `dns_watch_reachable` | gauge | 1/0 per `domain`, with `result` (`reachable`/`unreachable`) and `error_kind` (`timeout`, `dns`, `connect`, `tls`, `status`, `other`). |
 | `dns_watch_tls_expiry_days` | gauge | Days until certificate expiry per `domain`, when a certificate was seen. |
 | `heimdall.run` | span | One run; attributes `heimdall.domains`, `heimdall.events`, `heimdall.duration_seconds`, `heimdall.failed_checks`. |
@@ -158,10 +161,40 @@ auth:
 | `slack.post` | span | The webhook HTTP request (created by `otelhttp`). |
 | `slack.notify` | span | Formatting and sending one message; attribute `slack.events`. |
 
+## Deploying on Kubernetes
+
+A Helm chart lives in [`helm/heimdall`](helm/heimdall/README.md).
+It renders:
+
+- `CronJob` (`*/5 * * * *`, `concurrencyPolicy: Forbid`, `backoffLimit: 2`,
+  `activeDeadlineSeconds: 120`) running the non-root, read-only binary
+- `ConfigMap` with `config.yaml` rendered from values; optional `Secret` for
+  the Slack webhook and per-domain credentials (or `existingSecret`)
+- `PersistentVolumeClaim` (`ReadWriteOncePod`) mounted at `/var/lib/heimdall`
+  for `state.json` — state must survive between pods
+- `NetworkPolicy` restricting egress to DNS/53, HTTP(S), OTLP/4317
+- `PrometheusRule` with `HeimdallJobStale`, `HeimdallDomainUnreachable`,
+  `HeimdallTLSExpiringSoon`, `HeimdallTLSExpired` and
+  `HeimdallSlackDeliveryFailing`
+
+```sh
+helm upgrade --install heimdall deploy/helm/heimdall \
+  --namespace heimdall --create-namespace \
+  --set image.repository=ghcr.io/OWNER/heimdall --set image.tag=0.1.0 \
+  --set slack.secret.value='https://hooks.slack.com/services/...' \
+  -f values-production.yaml
+kubectl -n heimdall create job --from=cronjob/heimdall-heimdall heimdall-manual-1
+```
+
+See [`deploy/helm/heimdall/README.md`](deploy/helm/heimdall/README.md) for
+values, the after-install steps and the operational gotchas (PVC, cooldown vs
+schedule, NetworkPolicy, OTel).
+
 ## Continuous integration
 
 `.github/workflows/ci.yaml` runs on pushes to `main` and on pull requests:
-gofmt check, `go vet`, `go test -race` with coverage, and a binary build.
+gofmt check, `go vet`, `go test -race` with coverage, a binary build, and
+`helm lint` + `helm template` + kubeconform on the chart.
 
 ## OpenTelemetry
 

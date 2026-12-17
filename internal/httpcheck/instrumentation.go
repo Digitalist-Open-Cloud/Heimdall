@@ -108,6 +108,9 @@ func (i *Instruments) CheckProbe(ctx context.Context, checker *Checker, domain, 
 		if span != nil && probe.Auth != nil {
 			span.SetAttributes(attribute.Bool("http.auth_configured", true))
 		}
+		if span != nil && res.Stage != StageNone {
+			span.SetAttributes(attribute.String("http.failure_stage", string(res.Stage)))
+		}
 	}
 	if res.Cert != nil {
 		days := res.Cert.ExpiresIn(now).Hours() / 24
