@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 )
@@ -68,6 +69,44 @@ type Result struct {
 	Cert *Certificate
 }
 
+// Auth describes credentials for a single probe. Values are secrets: they are
+// never logged, never put into span attributes, and never included in errors.
+type Auth struct {
+	// Type is "basic", "bearer" or "header".
+	Type string
+	// Basic
+	Username string
+	Password string
+	// Bearer
+	Token string
+	// Header
+	Header string
+	Value  string
+}
+
+// apply sets the Authorization, or custom header, on req.
+func (a *Auth) apply(req *http.Request) {
+	if a == nil || a.Type == "" {
+		return
+	}
+	switch a.Type {
+	case "basic":
+		req.SetBasicAuth(a.Username, a.Password)
+	case "bearer":
+		req.Header.Set("Authorization", "Bearer "+a.Token)
+	case "header":
+		req.Header.Set(a.Header, a.Value)
+	}
+}
+
+// Probe is per-request settings that override the Checker defaults.
+type Probe struct {
+	// ExpectedStatus overrides Options.ExpectedStatus when non-empty.
+	ExpectedStatus []int
+	// Auth adds credentials to the request. Nil sends none.
+	Auth *Auth
+}
+
 // Options configures a Checker.
 type Options struct {
 	// Timeout bounds a whole probe, including redirects.
@@ -116,7 +155,13 @@ func New(opts Options) *Checker {
 // URL is HTTPS) and classifies failures. A 3xx response when redirects are not
 // followed counts as a failure unless its status is in ExpectedStatus.
 func (c *Checker) Check(ctx context.Context, rawURL string) Result {
-	return c.check(ctx, rawURL)
+	return c.check(ctx, rawURL, Probe{})
+}
+
+// CheckProbe is Check with per-request settings: credentials to send and an
+// expected status set that overrides the Checker default.
+func (c *Checker) CheckProbe(ctx context.Context, rawURL string, probe Probe) Result {
+	return c.check(ctx, rawURL, probe)
 }
 
 // withTransport returns a copy of the Checker that routes requests through
@@ -127,7 +172,7 @@ func (c *Checker) withTransport(wrap func(http.RoundTripper) http.RoundTripper) 
 	return &clone
 }
 
-func (c *Checker) check(ctx context.Context, rawURL string) Result {
+func (c *Checker) check(ctx context.Context, rawURL string, probe Probe) Result {
 	ctx, cancel := context.WithTimeout(ctx, c.opts.Timeout)
 	defer cancel()
 
@@ -160,7 +205,7 @@ func (c *Checker) check(ctx context.Context, rawURL string) Result {
 	client := &http.Client{
 		Timeout:       c.opts.Timeout,
 		Transport:     transport,
-		CheckRedirect: c.redirectPolicy(),
+		CheckRedirect: c.redirectPolicy(rawURL, probe.Auth),
 	}
 	defer client.CloseIdleConnections()
 
@@ -170,6 +215,7 @@ func (c *Checker) check(ctx context.Context, rawURL string) Result {
 	}
 	req.Header.Set("User-Agent", c.opts.UserAgent)
 	req.Header.Set("Accept", "*/*")
+	probe.Auth.apply(req)
 
 	resp, err := client.Do(req)
 	if err != nil {
@@ -182,7 +228,7 @@ func (c *Checker) check(ctx context.Context, rawURL string) Result {
 		FinalURL:   resp.Request.URL.String(),
 		Cert:       captured.cert,
 	}
-	if !c.statusExpected(resp.StatusCode) {
+	if !statusExpected(resp.StatusCode, probe.ExpectedStatus, c.opts.ExpectedStatus) {
 		res.ErrorKind = ErrStatus
 		res.Err = fmt.Errorf("unexpected status %d", resp.StatusCode)
 		return res
@@ -191,13 +237,17 @@ func (c *Checker) check(ctx context.Context, rawURL string) Result {
 	return res
 }
 
-func (c *Checker) statusExpected(code int) bool {
-	if len(c.opts.ExpectedStatus) == 0 {
+func statusExpected(code int, perProbe, global []int) bool {
+	expected := perProbe
+	if len(expected) == 0 {
+		expected = global
+	}
+	if len(expected) == 0 {
 		// Without a configured set, treat the classic healthy codes as ok.
 		return code == http.StatusOK || code == http.StatusNoContent ||
 			code == http.StatusMovedPermanently || code == http.StatusFound
 	}
-	for _, want := range c.opts.ExpectedStatus {
+	for _, want := range expected {
 		if code == want {
 			return true
 		}
@@ -205,12 +255,33 @@ func (c *Checker) statusExpected(code int) bool {
 	return false
 }
 
-func (c *Checker) redirectPolicy() func(*http.Request, []*http.Request) error {
-	if c.opts.FollowRedirects {
-		return nil
+// redirectPolicy returns the CheckRedirect function for a probe.
+//
+// Besides honouring FollowRedirects, it strips credentials when a redirect
+// leaves the original host. The standard client would re-send Authorization
+// to the same hostname on a different port and copy custom auth headers on
+// any redirect; a probe must never hand its credentials to another endpoint.
+func (c *Checker) redirectPolicy(rawURL string, auth *Auth) func(*http.Request, []*http.Request) error {
+	if !c.opts.FollowRedirects {
+		return func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
+		}
 	}
-	return func(_ *http.Request, _ []*http.Request) error {
-		return http.ErrUseLastResponse
+	var initialHost string
+	if u, err := url.Parse(rawURL); err == nil {
+		initialHost = u.Host
+	}
+	return func(req *http.Request, _ []*http.Request) error {
+		if auth == nil || req.URL.Host == initialHost {
+			return nil
+		}
+		switch auth.Type {
+		case "basic", "bearer":
+			req.Header.Del("Authorization")
+		case "header":
+			req.Header.Del(auth.Header)
+		}
+		return nil
 	}
 }
 

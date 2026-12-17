@@ -23,8 +23,8 @@ import (
 	"time"
 
 	"github.com/mikke/heimdall/internal/config"
-	"github.com/mikke/heimdall/internal/dns"
-	"github.com/mikke/heimdall/internal/httpcheck"
+	"github.com/mikke/heimdall/internal/runner"
+	"github.com/mikke/heimdall/internal/state"
 	"github.com/mikke/heimdall/internal/telemetry"
 )
 
@@ -89,9 +89,14 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		}
 	}()
 
-	resolver, err := dns.New(cfg.DNS.Resolver, time.Duration(cfg.DNS.TimeoutSeconds)*time.Second)
+	store := state.NewFileStore(cfg.StateFile)
+	runner, err := runner.New(cfg, store, logger, runner.Options{
+		DryRun: *dryRun,
+		// Cooldown: one alert of each kind per domain per interval window.
+		Cooldown: time.Duration(cfg.IntervalMinutes) * time.Minute,
+	})
 	if err != nil {
-		logger.Error("invalid DNS resolver configuration", "error", err)
+		logger.Error("invalid configuration", "error", err)
 		return exitRuntime
 	}
 
@@ -99,52 +104,17 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		"version", version,
 		"config", *configPath,
 		"domains", len(cfg.Domains),
-		"resolver", resolver.Server(),
+		"resolver", cfg.DNS.Resolver,
+		"state_file", cfg.StateFile,
 		"dry_run", *dryRun,
 	)
 
-	if *dryRun {
-		// A dry run reports what the checks observe and sends nothing; no
-		// state is written and no Slack request is made.
-		dnsInst := dns.NewInstruments()
-		httpInst := httpcheck.NewInstruments()
-		checker := httpcheck.New(httpcheck.Options{
-			Timeout:         cfg.HTTP.Timeout(),
-			ExpectedStatus:  cfg.HTTP.ExpectedStatus,
-			FollowRedirects: cfg.HTTP.FollowRedirectsEnabled(),
-			UserAgent:       cfg.HTTP.UserAgent,
-		})
-		now := time.Now()
-		for _, d := range cfg.Domains {
-			for _, rt := range d.RecordTypes {
-				res := dnsInst.Lookup(ctx, resolver, d.Name, rt)
-				attrs := []any{"domain", d.Name, "record_type", rt, "status", string(res.Status)}
-				switch {
-				case res.Status == dns.StatusError:
-					logger.Warn("DNS lookup failed", append(attrs, "records", res.Records, "error", res.Err)...)
-				default:
-					logger.Info("DNS lookup", append(attrs, "records", res.Records)...)
-				}
-			}
-			res := httpInst.Check(ctx, checker, d.Name, d.URL, now)
-			attrs := []any{"domain", d.Name, "url", d.URL, "reachable", res.Reachable, "status_code", res.StatusCode}
-			if res.Err != nil {
-				attrs = append(attrs, "error_kind", string(res.ErrorKind), "error", res.Err)
-			}
-			if cfg.HTTP.TLSCheckEnabled() && res.Cert != nil {
-				days := res.Cert.ExpiresIn(now).Hours() / 24
-				attrs = append(attrs, "tls_expires_in_days", days, "tls_expiring_soon", days < float64(cfg.HTTP.TLSWarnDays))
-			}
-			if res.Reachable {
-				logger.Info("HTTP check", attrs...)
-			} else {
-				logger.Warn("HTTP check failed", attrs...)
-			}
-		}
+	res, err := runner.Run(ctx)
+	if err != nil {
+		logger.Error("run failed", "error", err)
+		return exitRuntime
 	}
-
-	// The checking pipeline (state, diffing, Slack) is added in later phases.
-	logger.Info("run complete", "domains_checked", 0, "note", "diff and alerting not implemented yet")
+	logger.Info("run complete", "domains_checked", res.DomainsChecked, "events", len(res.Events), "dns_changes", res.DNSChanges)
 	return exitOK
 }
 

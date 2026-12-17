@@ -17,10 +17,46 @@ configured upstream, with normalized and sorted answers.
 
 Phase 3 (reachability checks) is in place: HTTP(S) GET with configurable
 timeout, expected status codes and redirect handling, plus TLS certificate
-capture and expiry reporting. `-dry-run` logs both the records each domain
-resolves to and whether its URL is reachable.
+capture and expiry reporting.
 
-State, diffing and Slack notifications are added in later phases.
+Phase 4 (state and diffing) is in place: each run loads `state_file`,
+compares the new observations with the last known state, emits change and
+transition events, and saves the new state atomically.
+
+Slack notifications are added in the next phase; until then events are logged
+and counted in metrics.
+
+## How a run decides to alert
+
+State is one JSON file per installation (`state_file`, **on a Kubernetes
+PersistentVolumeClaim** — a fresh pod has no local disk, so state must survive
+between runs).
+
+- **First run (no state file):** baseline only. Records, reachability and
+  certificate are recorded; nothing is alerted, even if a domain is already
+  unreachable.
+- **DNS change:** records are compared per type as sets. Anything added,
+  removed or replaced triggers one `dns_change` event for the domain. The
+  first time a record type is observed it is just recorded.
+- **Lookup failure vs NXDOMAIN:** a failed lookup (timeout, SERVFAIL) leaves
+  the previous records in state and never looks like a change. NXDOMAIN is a
+  real answer: the record set becomes empty and triggers a change if records
+  existed before.
+- **Reachability:** only domains with a `url` are probed. Alerts fire only on a
+  transition — reachable → unreachable (`unreachable`, with status code and
+  error kind) and unreachable → reachable (`recovered`). Repeated failing runs
+  do not re-alert.
+- **TLS:** a certificate enters the warning window (`tls_expiring`, within
+  `http.tls_warn_days`) or has expired (`tls_expired`); `http.tls_check: false`
+  disables both.
+- **Cooldown:** an event kind that was already sent for a domain is suppressed
+  for `interval_minutes` worth of time; `recovered` is never suppressed.
+- **Every save is atomic** (temp file + rename in the same directory), so a
+  pod killed mid-write cannot truncate the file. A corrupt or newer-version
+  state file aborts the run (exit 2) instead of silently re-baselining; delete
+  it to re-baseline.
+- **One domain's failed check** does not fail the run. If *every* DNS lookup
+  fails, the run is marked failed so a dead resolver shows up.
 
 ## Usage
 
@@ -31,7 +67,7 @@ heimdall -config /etc/heimdall/config.yaml [-dry-run] [-version]
 | Flag | Default | Meaning |
 | --- | --- | --- |
 | `-config` | `$HEIMDALL_CONFIG` or `/etc/heimdall/config.yaml` | Configuration file |
-| `-dry-run` | `false` | Check and report without sending alerts |
+| `-dry-run` | `false` | Check and report without sending alerts or writing state |
 | `-version` | | Print version and exit |
 
 Exit codes: `0` run completed, `1` configuration or usage error, `2` runtime
@@ -47,6 +83,43 @@ Every DNS lookup goes through the single upstream in `dns.resolver`
 (default `1.1.1.1:53`) so answers from CDN or geo-aware names compare cleanly
 between runs.
 
+`url` is optional per domain. Without it the domain is watched for DNS changes
+only: no reachability probe is sent, no TLS certificate is checked, and the
+stored reachability fields are left as they were.
+
+### Protected endpoints
+
+A domain whose URL needs credentials gets an `auth` block. Only the **names**
+of environment variables are in the config; the values come from the
+environment (in Kubernetes, `secretKeyRef` in the CronJob's env):
+
+```yaml
+auth:
+  type: basic          # username + password_env
+  username: monitor
+  password_env: INTERNAL_PASSWORD
+# or
+auth:
+  type: bearer         # token_env -> Authorization: Bearer <token>
+  token_env: API_TOKEN
+# or
+auth:
+  type: header         # custom header from an env var
+  header: X-Api-Key
+  value_env: PARTNER_API_KEY
+```
+
+- A missing/empty secret env var is a check error, not an outage: the probe is
+  not sent unauthenticated (which would report a false 401), the previous
+  state is kept and the run logs the misconfiguration.
+- Credentials are sent only to the configured host: they are stripped when a
+  redirect leaves it. They never appear in logs, spans, metrics or errors.
+- A 401/403 with credentials configured is a real `unreachable` status
+  failure (wrong password, revoked token, protected endpoint broken).
+- A URL whose design answers 401/403 (a login-gated page) can declare it
+  healthy per domain with `expected_status: [200, 401]`; the global
+  `http.expected_status` remains the default for every other domain.
+
 ## OpenTelemetry data
 
 | Instrument | Type | Description |
@@ -57,6 +130,11 @@ between runs.
 | `tls.check` | span | Certificate expiry read; attribute `tls.expires_in_days`. |
 | `dns_watch_reachable` | gauge | 1/0 per `domain`, with `result` (`reachable`/`unreachable`) and `error_kind` (`timeout`, `dns`, `connect`, `tls`, `status`, `other`). |
 | `dns_watch_tls_expiry_days` | gauge | Days until certificate expiry per `domain`, when a certificate was seen. |
+| `heimdall.run` | span | One run; attributes `heimdall.domains`, `heimdall.events`, `heimdall.duration_seconds`, `heimdall.failed_checks`. |
+| `dns_watch_run_duration_seconds` | histogram | Duration of a run. |
+| `dns_watch_last_success_timestamp` | gauge | Unix time of the last successful run; the basis for a stale-job alert. |
+| `dns_watch_changes_total` | counter | DNS changes by `domain` and `record_type`. |
+| `dns_watch_slack_notifications_total` | counter | Alert delivery attempts by `kind` and `result` (`sent`, `failed`, `dry_run`). |
 
 ## Continuous integration
 

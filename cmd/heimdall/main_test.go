@@ -16,48 +16,6 @@ import (
 
 // startFakeDNS runs a UDP DNS server that answers A queries for any name with
 // ip and returns NOERROR with no answers for everything else.
-func TestDryRunChecksReachability(t *testing.T) {
-	t.Setenv("OTEL_SDK_DISABLED", "true")
-	addr := startFakeDNS(t, "203.0.113.10")
-	okServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer okServer.Close()
-	badServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusBadGateway)
-	}))
-	defer badServer.Close()
-
-	dir := t.TempDir()
-	path := filepath.Join(dir, "config.yaml")
-	cfg := "dns:\n  resolver: " + addr + "\ndomains:\n" +
-		"  - name: ok.example.com\n    record_types: [A]\n    url: " + okServer.URL + "\n" +
-		"  - name: bad.example.com\n    record_types: [A]\n    url: " + badServer.URL + "\n"
-	if err := os.WriteFile(path, []byte(cfg), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	var stdout, stderr bytes.Buffer
-	code := run(context.Background(), []string{"-config", path, "-dry-run"}, &stdout, &stderr)
-	if code != exitOK {
-		t.Fatalf("exit = %d, want %d (stderr: %s)", code, exitOK, stderr.String())
-	}
-	out := stdout.String()
-	for _, want := range []string{
-		`"msg":"HTTP check"`,
-		`"domain":"ok.example.com"`,
-		`"reachable":true`,
-		`"msg":"HTTP check failed"`,
-		`"domain":"bad.example.com"`,
-		`"reachable":false`,
-		`"error_kind":"status"`,
-	} {
-		if !strings.Contains(out, want) {
-			t.Errorf("stdout = %q, want it to contain %q", out, want)
-		}
-	}
-}
-
 func startFakeDNS(t *testing.T, ip string) string {
 	t.Helper()
 	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
@@ -84,6 +42,9 @@ func startFakeDNS(t *testing.T, ip string) string {
 }
 
 const testConfig = `
+dns:
+  resolver: 127.0.0.1:1
+  timeout_seconds: 1
 domains:
   - name: example.com
     record_types: [A]
@@ -168,9 +129,14 @@ func TestValidConfigRuns(t *testing.T) {
 func TestDryRunResolvesConfiguredDomains(t *testing.T) {
 	t.Setenv("OTEL_SDK_DISABLED", "true")
 	addr := startFakeDNS(t, "203.0.113.10")
+	urlSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer urlSrv.Close()
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config.yaml")
-	cfg := "dns:\n  resolver: " + addr + "\ndomains:\n  - name: example.com\n    record_types: [A, AAAA]\n    url: https://example.com/\n"
+	cfg := "dns:\n  resolver: " + addr + "\nstate_file: " + filepath.Join(dir, "state.json") +
+		"\ndomains:\n  - name: example.com\n    record_types: [A, AAAA]\n    url: " + urlSrv.URL + "\n"
 	if err := os.WriteFile(path, []byte(cfg), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -182,11 +148,8 @@ func TestDryRunResolvesConfiguredDomains(t *testing.T) {
 	}
 	out := stdout.String()
 	for _, want := range []string{
-		`"record_type":"A"`,
-		`"status":"ok"`,
-		`"records":["203.0.113.10"]`,
-		`"record_type":"AAAA"`,
-		`"records":[]`,
+		`"domains_checked":1`,
+		`"msg":"run complete"`,
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("stdout = %q, want it to contain %q", out, want)
@@ -197,9 +160,14 @@ func TestDryRunResolvesConfiguredDomains(t *testing.T) {
 func TestDryRunReportsLookupFailure(t *testing.T) {
 	t.Setenv("OTEL_SDK_DISABLED", "true")
 	// Nothing listens on port 1: queries fail fast with connection refused.
+	urlSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer urlSrv.Close()
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config.yaml")
-	cfg := "dns:\n  resolver: 127.0.0.1:1\n  timeout_seconds: 1\ndomains:\n  - name: example.com\n    record_types: [A]\n    url: https://example.com/\n"
+	cfg := "dns:\n  resolver: 127.0.0.1:1\n  timeout_seconds: 1\nstate_file: " + filepath.Join(dir, "state.json") +
+		"\ndomains:\n  - name: example.com\n    record_types: [A]\n    url: " + urlSrv.URL + "\n"
 	if err := os.WriteFile(path, []byte(cfg), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -209,8 +177,110 @@ func TestDryRunReportsLookupFailure(t *testing.T) {
 	if code != exitOK {
 		t.Fatalf("exit = %d, want %d (stderr: %s)", code, exitOK, stderr.String())
 	}
-	if !strings.Contains(stdout.String(), `"status":"error"`) {
+	if !strings.Contains(stdout.String(), `"msg":"DNS lookup failed"`) {
 		t.Errorf("stdout = %q, want a DNS lookup failure logged", stdout.String())
+	}
+}
+
+func TestDryRunChecksReachability(t *testing.T) {
+	t.Setenv("OTEL_SDK_DISABLED", "true")
+	addr := startFakeDNS(t, "203.0.113.10")
+	okServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer okServer.Close()
+	badServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer badServer.Close()
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yaml")
+	cfg := "dns:\n  resolver: " + addr + "\nstate_file: " + filepath.Join(dir, "state.json") +
+		"\ndomains:\n" +
+		"  - name: ok.example.com\n    record_types: [A]\n    url: " + okServer.URL + "\n" +
+		"  - name: bad.example.com\n    record_types: [A]\n    url: " + badServer.URL + "\n"
+	if err := os.WriteFile(path, []byte(cfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	code := run(context.Background(), []string{"-config", path, "-dry-run"}, &stdout, &stderr)
+	if code != exitOK {
+		t.Fatalf("exit = %d, want %d (stderr: %s)", code, exitOK, stderr.String())
+	}
+	out := stdout.String()
+	for _, want := range []string{
+		`"msg":"run complete"`,
+		`"domains_checked":2`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("stdout = %q, want it to contain %q", out, want)
+		}
+	}
+	if strings.Contains(out, "domain unreachable") {
+		t.Errorf("dry-run produced live alert events: %q", out)
+	}
+}
+
+func TestRunSupportsDNSOnlyDomains(t *testing.T) {
+	t.Setenv("OTEL_SDK_DISABLED", "true")
+	addr := startFakeDNS(t, "203.0.113.10")
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yaml")
+	statePath := filepath.Join(dir, "state.json")
+	cfg := "dns:\n  resolver: " + addr + "\nstate_file: " + statePath +
+		"\ndomains:\n  - name: mail.example.com\n    record_types: [A]\n"
+	if err := os.WriteFile(path, []byte(cfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	if code := run(context.Background(), []string{"-config", path}, &stdout, &stderr); code != exitOK {
+		t.Fatalf("exit = %d, want %d (stderr: %s)", code, exitOK, stderr.String())
+	}
+	raw, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatalf("state file not written: %v", err)
+	}
+	if !strings.Contains(string(raw), `"mail.example.com"`) || !strings.Contains(string(raw), `"203.0.113.10"`) {
+		t.Errorf("state = %s, want DNS-only domain recorded", raw)
+	}
+	if strings.Contains(string(raw), `"reachable": true`) {
+		t.Errorf("state = %s, want reachability untouched for a DNS-only domain", raw)
+	}
+}
+
+func TestRunPersistsStateAndAlertsOnChange(t *testing.T) {
+	t.Setenv("OTEL_SDK_DISABLED", "true")
+	addr := startFakeDNS(t, "203.0.113.10")
+	urlSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer urlSrv.Close()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yaml")
+	statePath := filepath.Join(dir, "state.json")
+	cfg := "dns:\n  resolver: " + addr + "\nstate_file: " + statePath +
+		"\ndomains:\n  - name: example.com\n    record_types: [A]\n    url: " + urlSrv.URL + "\n"
+	if err := os.WriteFile(path, []byte(cfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// First run: baseline, writes state, no alert events.
+	var stdout, stderr bytes.Buffer
+	if code := run(context.Background(), []string{"-config", path}, &stdout, &stderr); code != exitOK {
+		t.Fatalf("first run exit = %d (stderr: %s)", code, stderr.String())
+	}
+	if strings.Contains(stdout.String(), "detected") || strings.Contains(stdout.String(), "unreachable") {
+		t.Errorf("baseline run logged an alert-worthy event: %s", stdout.String())
+	}
+	raw, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatalf("state file not written: %v", err)
+	}
+	if !strings.Contains(string(raw), `"example.com"`) || !strings.Contains(string(raw), `"203.0.113.10"`) {
+		t.Errorf("state = %s, want domain and A record", raw)
 	}
 }
 

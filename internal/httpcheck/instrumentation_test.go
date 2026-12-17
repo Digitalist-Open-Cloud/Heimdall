@@ -5,6 +5,7 @@ import (
 	"crypto/x509"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -164,6 +165,60 @@ func TestInstrumentsTLSCertificateMetrics(t *testing.T) {
 	}
 	if labels := labelsOf(points[0].Attributes); labels["domain"] != "example.com" {
 		t.Errorf("labels = %v", labels)
+	}
+}
+
+func TestInstrumentsAuthNeverAppearsInTelemetry(t *testing.T) {
+	const secret = "super-secret-token-123"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+secret {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	inst, rec, reader := newTestInstruments(t)
+	checker := New(Options{Timeout: 2 * time.Second, ExpectedStatus: []int{200}})
+	res := inst.CheckProbe(context.Background(), checker, "example.com", srv.URL, time.Now(),
+		Probe{Auth: &Auth{Type: "bearer", Token: secret}})
+	if !res.Reachable {
+		t.Fatalf("CheckProbe = %+v, want reachable", res)
+	}
+
+	for _, span := range rec.Ended() {
+		for _, a := range span.Attributes() {
+			if strings.Contains(a.Value.Emit(), secret) {
+				t.Errorf("span %q attribute %q leaks the secret: %v", span.Name(), a.Key, a.Value)
+			}
+		}
+		tlsSpan := span.Name() == SpanTLSCheck
+		if tlsSpan {
+			if v, ok := attrValue(span.Attributes(), "http.auth_configured"); !ok || !v.AsBool() {
+				t.Errorf("http.auth_configured = %v, want true", v)
+			}
+		}
+	}
+
+	var rm metricdata.ResourceMetrics
+	if err := reader.Collect(context.Background(), &rm); err != nil {
+		t.Fatal(err)
+	}
+	for _, sm := range rm.ScopeMetrics {
+		for _, m := range sm.Metrics {
+			g, ok := m.Data.(metricdata.Gauge[int64])
+			if !ok {
+				continue
+			}
+			for _, dp := range g.DataPoints {
+				for _, a := range dp.Attributes.ToSlice() {
+					if strings.Contains(a.Value.AsString(), secret) {
+						t.Errorf("metric %q label %q leaks the secret", m.Name, a.Key)
+					}
+				}
+			}
+		}
 	}
 }
 

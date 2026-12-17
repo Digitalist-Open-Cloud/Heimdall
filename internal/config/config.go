@@ -67,14 +67,122 @@ type HTTPConfig struct {
 }
 
 // Domain describes what to watch for a single DNS name: its records and,
-// optionally, the URL to probe for reachability.
+// optionally, the URL to probe for reachability. Without URL the domain is
+// watched for DNS changes only: no reachability probe and no TLS check.
 type Domain struct {
 	Name        string   `yaml:"name"`
 	RecordTypes []string `yaml:"record_types"`
 	URL         string   `yaml:"url"`
-	CNAMETarget string   `yaml:"cname_target"`
-	AllowedIPs  []string `yaml:"allowed_ips"`
+	// ExpectedStatus overrides http.expected_status for this domain. It
+	// exists because a login-gated endpoint may answer 401/403 by design
+	// while the global list stays strict.
+	ExpectedStatus []int `yaml:"expected_status"`
+	// Auth configures how the probe authenticates. Nil sends no credentials.
+	Auth *Auth `yaml:"auth"`
 }
+
+// Auth describes how a probe authenticates against a protected endpoint.
+//
+// Secret values are never stored here: the config only names the environment
+// variable that holds them, which is wired from a Kubernetes Secret.
+type Auth struct {
+	// Type is "basic", "bearer" or "header".
+	Type string `yaml:"type"`
+	// Username and PasswordEnv are for type "basic". The password itself
+	// is read from the named environment variable; an empty password is
+	// allowed (username token style) by leaving PasswordEnv empty.
+	Username    string `yaml:"username"`
+	PasswordEnv string `yaml:"password_env"`
+	// TokenEnv is for type "bearer": the environment variable holding the
+	// bearer token.
+	TokenEnv string `yaml:"token_env"`
+	// Header and ValueEnv are for type "header": the header name to send and
+	// the environment variable holding its value.
+	Header   string `yaml:"header"`
+	ValueEnv string `yaml:"value_env"`
+}
+
+// Auth types accepted by Validate.
+const (
+	AuthBasic  = "basic"
+	AuthBearer = "bearer"
+	AuthHeader = "header"
+)
+
+// SupportedAuthTypes lists the auth mechanisms the probe understands.
+var SupportedAuthTypes = []string{AuthBasic, AuthBearer, AuthHeader}
+
+// ExpectedStatusFor returns the status codes considered healthy for the
+// domain, falling back to the global list.
+func (d Domain) ExpectedStatusFor(global []int) []int {
+	if len(d.ExpectedStatus) > 0 {
+		return d.ExpectedStatus
+	}
+	return global
+}
+
+// ResolvedAuth is auth with the secret values read from the environment.
+// It must never be logged or put into span attributes.
+type ResolvedAuth struct {
+	Type     string
+	Username string
+	Password string
+	Token    string
+	Header   string
+	Value    string
+}
+
+// ResolveAuth reads the secret values named by a.Auth from getenv. An empty
+// or nil Auth returns nil, meaning the probe sends no credentials. A secret
+// environment variable that is named but unset is an error: the probe would
+// otherwise silently send unauthenticated requests and report 401/403 as an
+// outage.
+func (d Domain) ResolveAuth(getenv func(string) string) (*ResolvedAuth, error) {
+	a := d.Auth
+	if a == nil {
+		return nil, nil
+	}
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+	lookup := func(name string) (string, error) {
+		v := getenv(name)
+		if v == "" {
+			return "", fmt.Errorf("environment variable %s is empty or unset", name)
+		}
+		return v, nil
+	}
+
+	switch a.Type {
+	case AuthBasic:
+		out := &ResolvedAuth{Type: AuthBasic, Username: a.Username}
+		if a.PasswordEnv != "" {
+			pw, err := lookup(a.PasswordEnv)
+			if err != nil {
+				return nil, err
+			}
+			out.Password = pw
+		}
+		return out, nil
+	case AuthBearer:
+		tok, err := lookup(a.TokenEnv)
+		if err != nil {
+			return nil, err
+		}
+		return &ResolvedAuth{Type: AuthBearer, Token: tok}, nil
+	case AuthHeader:
+		v, err := lookup(a.ValueEnv)
+		if err != nil {
+			return nil, err
+		}
+		return &ResolvedAuth{Type: AuthHeader, Header: a.Header, Value: v}, nil
+	default:
+		return nil, fmt.Errorf("unsupported auth type %q", a.Type)
+	}
+}
+
+// ProbesReachability reports whether a reachability probe is configured.
+func (d Domain) ProbesReachability() bool { return d.URL != "" }
 
 // Errors reported when the configuration file is unusable. They are distinct
 // from runtime check failures so the CLI can map them to exit code 1.
@@ -207,14 +315,62 @@ func (c *Config) Validate() error {
 			}
 			seenTypes[rt] = struct{}{}
 		}
-		if d.URL == "" {
-			add("%s.url: must not be empty", prefix)
-		} else if err := validateURL(d.URL); err != nil {
-			add("%s.url: %v", prefix, err)
+		// url is optional: without it the domain is only watched for DNS
+		// changes, with no reachability probe and no TLS check.
+		if d.URL != "" {
+			if err := validateURL(d.URL); err != nil {
+				add("%s.url: %v", prefix, err)
+			}
+		}
+		if err := validateAuth(d.Auth); err != nil {
+			add("%s.auth: %v", prefix, err)
+		}
+		for _, code := range d.ExpectedStatus {
+			if code < 100 || code > 599 {
+				add("%s.expected_status: %d is not an HTTP status code", prefix, code)
+			}
 		}
 	}
 	if len(errs) > 0 {
 		return fmt.Errorf("%w: %w", ErrInvalid, errors.Join(errs...))
+	}
+	return nil
+}
+
+func validateAuth(a *Auth) error {
+	if a == nil {
+		return nil
+	}
+	switch a.Type {
+	case AuthBasic:
+		if a.Username == "" && a.PasswordEnv == "" {
+			return errors.New("basic auth needs a username or a password_env")
+		}
+		if a.TokenEnv != "" || a.Header != "" || a.ValueEnv != "" {
+			return errors.New("basic auth does not use token_env, header or value_env")
+		}
+	case AuthBearer:
+		if a.TokenEnv == "" {
+			return errors.New("bearer auth needs token_env")
+		}
+		if a.Username != "" || a.PasswordEnv != "" || a.Header != "" || a.ValueEnv != "" {
+			return errors.New("bearer auth does not use username, password_env, header or value_env")
+		}
+	case AuthHeader:
+		if a.Header == "" {
+			return errors.New("header auth needs header")
+		}
+		if a.ValueEnv == "" {
+			return errors.New("header auth needs value_env")
+		}
+		if strings.ContainsAny(a.Header, " \t\r\n:") {
+			return fmt.Errorf("header %q contains invalid characters", a.Header)
+		}
+		if a.Username != "" || a.PasswordEnv != "" || a.TokenEnv != "" {
+			return errors.New("header auth does not use username, password_env or token_env")
+		}
+	default:
+		return fmt.Errorf("unsupported type %q (want basic, bearer or header)", a.Type)
 	}
 	return nil
 }

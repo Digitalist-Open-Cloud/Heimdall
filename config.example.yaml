@@ -26,8 +26,38 @@ http:
   tls_warn_days: 14
 
 domains:
+  # With a URL: DNS records, reachability and TLS are watched.
   - name: example.com
     record_types: [A, AAAA, CNAME]
     url: https://example.com/
-    # cname_target: www.example.com
-    # allowed_ips: [203.0.113.10]
+
+  # Without a URL: DNS records only. No reachability probe, no TLS check.
+  # - name: mail.example.com
+  #   record_types: [A, AAAA]
+
+  # Protected endpoints: credentials are read from environment variables,
+  # never written here. Wire them from a Kubernetes Secret.
+  # - name: internal.example.com
+  #   record_types: [A]
+  #   url: https://internal.example.com/
+  #   auth:
+  #     type: basic              # basic | bearer | header
+  #     username: monitor
+  #     password_env: INTERNAL_PASSWORD
+  #   # An endpoint whose login page answers 401 by design can say so:
+  #   # expected_status: [200, 401]
+  #
+  # - name: api.example.com
+  #   record_types: [A]
+  #   url: https://api.example.com/health
+  #   auth:
+  #     type: bearer
+  #     token_env: API_TOKEN
+  #
+  # - name: partner.example.com
+  #   record_types: [A]
+  #   url: https://partner.example.com/
+  #   auth:
+  #     type: header
+  #     header: X-Api-Key
+  #     value_env: PARTNER_API_KEY

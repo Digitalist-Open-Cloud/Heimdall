@@ -16,8 +16,6 @@ domains:
   - name: example.com
     record_types: [A, AAAA, CNAME]
     url: https://example.com/
-    cname_target: www.example.com
-    allowed_ips: [203.0.113.10]
 `
 
 func TestParseValid(t *testing.T) {
@@ -81,6 +79,144 @@ domains:
 	}
 }
 
+func TestParseURLOptional(t *testing.T) {
+	cfg, err := Parse([]byte(`
+domains:
+  - name: dns-only.example.com
+    record_types: [A, AAAA]
+  - name: probed.example.com
+    record_types: [A]
+    url: https://probed.example.com/
+`))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if len(cfg.Domains) != 2 {
+		t.Fatalf("Domains = %d, want 2", len(cfg.Domains))
+	}
+	if cfg.Domains[0].URL != "" || cfg.Domains[0].ProbesReachability() {
+		t.Errorf("dns-only domain = %+v, want no probe", cfg.Domains[0])
+	}
+	if !cfg.Domains[1].ProbesReachability() {
+		t.Errorf("probed domain = %+v, want probe enabled", cfg.Domains[1])
+	}
+}
+
+func TestParseAuthValid(t *testing.T) {
+	cfg, err := Parse([]byte(`
+domains:
+  - name: basic.example.com
+    record_types: [A]
+    url: https://basic.example.com/
+    auth:
+      type: basic
+      username: monitor
+      password_env: BASIC_PASSWORD
+  - name: bearer.example.com
+    record_types: [A]
+    url: https://bearer.example.com/
+    auth:
+      type: bearer
+      token_env: BEARER_TOKEN
+    expected_status: [200, 401]
+  - name: header.example.com
+    record_types: [A]
+    url: https://header.example.com/
+    auth:
+      type: header
+      header: X-Api-Key
+      value_env: API_KEY
+`))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if cfg.Domains[0].Auth.Type != AuthBasic || cfg.Domains[0].Auth.PasswordEnv != "BASIC_PASSWORD" {
+		t.Errorf("basic auth = %+v", cfg.Domains[0].Auth)
+	}
+	if cfg.Domains[1].Auth.TokenEnv != "BEARER_TOKEN" {
+		t.Errorf("bearer auth = %+v", cfg.Domains[1].Auth)
+	}
+	if got := cfg.Domains[1].ExpectedStatusFor(cfg.HTTP.ExpectedStatus); len(got) != 2 || got[1] != 401 {
+		t.Errorf("ExpectedStatusFor = %v, want per-domain [200 401]", got)
+	}
+	if got := cfg.Domains[0].ExpectedStatusFor(cfg.HTTP.ExpectedStatus); len(got) != 4 {
+		t.Errorf("ExpectedStatusFor = %v, want global default", got)
+	}
+	if cfg.Domains[2].Auth.Header != "X-Api-Key" || cfg.Domains[2].Auth.ValueEnv != "API_KEY" {
+		t.Errorf("header auth = %+v", cfg.Domains[2].Auth)
+	}
+}
+
+func TestParseAuthInvalid(t *testing.T) {
+	tests := []struct {
+		name string
+		auth string
+		want string
+	}{
+		{"unknown type", "type: digest", `unsupported type "digest"`},
+		{"basic empty", "type: basic", "needs a username or a password_env"},
+		{"basic with token_env", "type: basic\n      username: u\n      token_env: T", "does not use token_env"},
+		{"bearer without token_env", "type: bearer", "needs token_env"},
+		{"bearer with username", "type: bearer\n      token_env: T\n      username: u", "does not use username"},
+		{"header without header", "type: header\n      value_env: V", "needs header"},
+		{"header without value_env", "type: header\n      header: X-Key", "needs value_env"},
+		{"header bad chars", "type: header\n      header: \"X-Key: oops\"\n      value_env: V", "invalid characters"},
+		{"header with token_env", "type: header\n      header: X-Key\n      value_env: V\n      token_env: T", "does not use"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			yaml := "domains:\n  - name: e.com\n    record_types: [A]\n    url: https://e.com/\n    auth:\n      " + tt.auth + "\n"
+			_, err := Parse([]byte(yaml))
+			if err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("error = %v, want it to contain %q", err, tt.want)
+			}
+		})
+	}
+}
+
+func TestParseExpectedStatusCodeRange(t *testing.T) {
+	_, err := Parse([]byte("domains:\n  - name: e.com\n    record_types: [A]\n    url: https://e.com/\n    expected_status: [99]\n"))
+	if err == nil || !strings.Contains(err.Error(), "not an HTTP status code") {
+		t.Fatalf("error = %v, want status code range error", err)
+	}
+}
+
+func TestResolveAuth(t *testing.T) {
+	env := map[string]string{"PW": "s3cret", "TOK": "tok-1", "KEY": "k-1"}
+	getenv := func(k string) string { return env[k] }
+
+	domain := func(auth *Auth) Domain {
+		return Domain{Name: "e.com", Auth: auth, RecordTypes: []string{"A"}, URL: "https://e.com/"}
+	}
+
+	got, err := domain(&Auth{Type: AuthBasic, Username: "monitor", PasswordEnv: "PW"}).ResolveAuth(getenv)
+	if err != nil || got.Password != "s3cret" || got.Username != "monitor" {
+		t.Errorf("basic = %+v, %v", got, err)
+	}
+	got, err = domain(&Auth{Type: AuthBearer, TokenEnv: "TOK"}).ResolveAuth(getenv)
+	if err != nil || got.Token != "tok-1" {
+		t.Errorf("bearer = %+v, %v", got, err)
+	}
+	got, err = domain(&Auth{Type: AuthHeader, Header: "X-Key", ValueEnv: "KEY"}).ResolveAuth(getenv)
+	if err != nil || got.Header != "X-Key" || got.Value != "k-1" {
+		t.Errorf("header = %+v, %v", got, err)
+	}
+
+	// Named but unset secret is an error, not a silent unauthenticated probe.
+	if _, err := domain(&Auth{Type: AuthBasic, Username: "monitor", PasswordEnv: "MISSING"}).ResolveAuth(getenv); err == nil {
+		t.Error("unset password_env resolved without error")
+	}
+	if _, err := domain(&Auth{Type: AuthBearer, TokenEnv: "MISSING"}).ResolveAuth(getenv); err == nil {
+		t.Error("unset token_env resolved without error")
+	}
+	if _, err := domain(&Auth{Type: AuthHeader, Header: "X-Key", ValueEnv: "MISSING"}).ResolveAuth(getenv); err == nil {
+		t.Error("unset value_env resolved without error")
+	}
+	if got, err := domain(nil).ResolveAuth(getenv); err != nil || got != nil {
+		t.Errorf("nil auth = %+v, %v, want nil", got, err)
+	}
+}
+
 func TestParseCustomResolver(t *testing.T) {
 	cfg, err := Parse([]byte("dns:\n  resolver: 9.9.9.9:53\n  timeout_seconds: 3\ndomains:\n  - name: e.com\n    record_types: [A]\n    url: https://e.com/\n"))
 	if err != nil {
@@ -118,9 +254,9 @@ func TestParseInvalid(t *testing.T) {
 			want: "scheme must be http or https",
 		},
 		{
-			name: "missing url",
-			yaml: "domains:\n  - name: e.com\n    record_types: [A]\n",
-			want: "url: must not be empty",
+			name: "invalid url",
+			yaml: "domains:\n  - name: e.com\n    record_types: [A]\n    url: http://\n",
+			want: "host must not be empty",
 		},
 		{
 			name: "duplicate domain",
